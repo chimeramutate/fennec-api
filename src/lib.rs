@@ -12,7 +12,7 @@ mod glue {
 
     use portix_extension::guest::portix::extension::{files, http, storage};
     use portix_extension::guest::{Guest, export_extension};
-    use portix_extension::ui::{Direction, Field, Hover, Node, Pair, Pick, Place, Row, Status, Style, Tab, TextSize, TextStyle, Token, TreeItem};
+    use portix_extension::ui::{Direction, Field, Hover, Key, Node, Pair, Pick, Place, Row, Status, Style, Tab, TextSize, TextStyle, Token, TreeItem};
 
     use crate::model::{self, Auth, BodyMode, Collection, Kind, Kv, Request};
     use crate::postman;
@@ -37,6 +37,17 @@ mod glue {
     enum Open {
         Request(usize, usize),
         Settings(usize),
+        /// A request from the tab strip's +, in no collection until it is saved.
+        Draft(usize),
+    }
+
+    /// The Save request dialog for a draft.
+    struct Saving {
+        draft: usize,
+        name: String,
+        filter: String,
+        /// The collection and the folder in it picked to save to.
+        at: Option<(usize, Vec<String>)>,
     }
 
     struct State {
@@ -59,6 +70,9 @@ mod glue {
         renaming: Option<String>,
         /// The + menu's choices are showing.
         adding: bool,
+        /// Requests not saved yet, kept only while Portix runs.
+        drafts: Collection,
+        saving: Option<Saving>,
         /// The raw body's languages are showing.
         picking_lang: bool,
         /// The collection page's tab: overview, auth or variables.
@@ -79,6 +93,15 @@ mod glue {
             keys: vec![],
             pick,
         }
+    }
+
+    fn label_node(text: &str) -> Node {
+        Node::Label { text: text.into(), style: Style::default(), marks: vec![] }
+    }
+
+    /// A primitive box; with `click`, clicking it sends that event with `value`.
+    fn bx(style: Style, children: Vec<Node>, click: Option<&str>, value: &str) -> Node {
+        Node::Box { style, children, click: click.map(str::to_owned), value: value.into(), copy: None, tip: None, keys: vec![], pick: None }
     }
 
     /// The raw body's language as a link with a caret, as Postman shows it beside the radios.
@@ -151,11 +174,12 @@ mod glue {
             click: Some(id.into()), value: String::new(), copy: None, tip: None, keys: vec![], pick: None,
         };
         let menu = Node::Box {
-            style: Style { padding_x: 4., padding_y: 4., background: Some(Token::SurfaceCard), border: Some(Token::Border), radius: 6., ..Style::default() },
+            style: Style { padding_x: 4., padding_y: 4., absolute: true, top: Some(34.), left: Some(0.), right: Some(0.), float: true, background: Some(Token::SurfaceCard), border: Some(Token::Border), radius: 6., ..Style::default() },
             children: vec![item("new-http", "HTTP", Token::Accent, "HTTP request"), item("new-graphql", "GQL", Token::Amber, "GraphQL request")],
             click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None,
         };
-        Node::Box { style: Style { gap: 6., ..Style::default() }, children: vec![head, menu], click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None }
+        // The menu hangs over the list instead of pushing it down.
+        Node::Box { style: Style::default(), children: vec![head, menu], click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None }
     }
 
     thread_local! {
@@ -171,6 +195,8 @@ mod glue {
             dropping_request: None,
             renaming: None,
             adding: false,
+            drafts: Collection { name: "Unsaved".into(), auth: Auth::None, ..Default::default() },
+            saving: None,
             picking_lang: false,
             collection_tab: "overview",
             clip: None,
@@ -312,8 +338,11 @@ mod glue {
         }
 
         fn request(&self, open: Open) -> Option<(&Collection, &Request)> {
-            let Open::Request(ci, ri) = open else { return None };
-            let c = &self.collections.get(ci)?.1;
+            let (c, ri) = match open {
+                Open::Request(ci, ri) => (&self.collections.get(ci)?.1, ri),
+                Open::Draft(i) => (&self.drafts, i),
+                Open::Settings(_) => return None,
+            };
             Some((c, c.requests.get(ri)?))
         }
 
@@ -364,6 +393,12 @@ mod glue {
 
         /// Changes the open request and keeps it.
         fn edit(&mut self, change: impl FnOnce(&mut Request)) {
+            if let Some(Open::Draft(i)) = self.current() {
+                if let Some(r) = self.drafts.requests.get_mut(i) {
+                    change(r);
+                }
+                return;
+            }
             let Some(Open::Request(ci, ri)) = self.current() else { return };
             let Some(r) = self.collections.get_mut(ci).and_then(|(_, c)| c.requests.get_mut(ri)) else { return };
             change(r);
@@ -374,6 +409,7 @@ mod glue {
         fn collection_index(&self) -> Option<usize> {
             match self.current()? {
                 Open::Request(ci, _) | Open::Settings(ci) => Some(ci),
+                Open::Draft(_) => None,
             }
         }
 
@@ -570,6 +606,7 @@ mod glue {
                 let selected = self.current().map(|o| match o {
                     Open::Request(ci, ri) => format!("{ci}/{ri}"),
                     Open::Settings(ci) => format!("c{ci}"),
+                    Open::Draft(_) => String::new(),
                 });
                 side.push(Node::Tree { id: "tree".into(), items, selected });
             }
@@ -585,6 +622,8 @@ mod glue {
                     .map(|(i, (o, _))| Tab {
                         id: i.to_string(),
                         label: match (o, self.request(*o)) {
+                            // A draft changed since it was made shows a dot, as Postman does.
+                            (Open::Draft(_), Some((_, r))) if *r != Request::new(&r.name) => format!("{}  {}  \u{2022}", tag(r).0, r.name),
                             (_, Some((_, r))) => format!("{}  {}", tag(r).0, r.name),
                             (Open::Settings(ci), _) => self.collections.get(*ci).map_or(String::new(), |(_, c)| c.name.clone()),
                             _ => String::new(),
@@ -626,7 +665,98 @@ mod glue {
                     confirm: "Delete".into(),
                 });
             }
+            // Cmd+S on a draft asks where to save it, as Postman does.
+            if matches!(self.current(), Some(Open::Draft(_))) {
+                let keys = ["cmd-s", "ctrl-s"].map(|k| Key { keys: k.into(), event: "save-ask".into() }).to_vec();
+                main = vec![Node::Box { style: Style { grow: true, full_width: true, gap: 12., ..Style::default() }, children: main, click: None, value: String::new(), copy: None, tip: None, keys, pick: None }];
+            }
+            if let Some(saving) = &self.saving {
+                main.push(self.save_dialog(saving));
+            }
             Node::Split { side, main }
+        }
+
+        /// Postman's Save request: a name, then the collection or folder to put it in.
+        fn save_dialog(&self, saving: &Saving) -> Node {
+            let filter = saving.filter.to_lowercase();
+            let mut rows = Vec::new();
+            for (ci, (_, c)) in self.collections.iter().enumerate() {
+                let mut folders: Vec<&[String]> = c.requests.iter().flat_map(|r| (1..=r.folder.len()).map(|n| &r.folder[..n])).collect();
+                folders.sort_by_key(|f| f.iter().map(|n| model::natural(n)).collect::<Vec<_>>());
+                folders.dedup();
+                let lines = std::iter::once((Vec::new(), c.name.clone())).chain(folders.into_iter().map(|f| (f.to_vec(), f.last().cloned().unwrap_or_default())));
+                for (path, label) in lines {
+                    if !filter.is_empty() && !label.to_lowercase().contains(&filter) {
+                        continue;
+                    }
+                    let on = saving.at.as_ref() == Some(&(ci, path.clone()));
+                    let id = if path.is_empty() { format!("c{ci}") } else { format!("{ci}/f/{}", path.join("/")) };
+                    rows.push(bx(
+                        Style { direction: Direction::Row, align: Some(Place::Center), height: Some(30.), padding_x: 10. + 16. * path.len() as f32, radius: 4., text_size: Some(TextSize::Sm), bold: path.is_empty(), text_color: Some(if on || path.is_empty() { Token::Text } else { Token::Muted }), background: on.then_some(Token::Selected), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() },
+                        vec![label_node(&label)],
+                        Some("save-at"),
+                        &id,
+                    ));
+                }
+            }
+            if rows.is_empty() {
+                rows.push(bx(Style { padding_x: 10., padding_y: 8., text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() }, vec![label_node(if self.collections.is_empty() { "No collections yet. Make one below." } else { "No collection or folder has that name." })], None, ""));
+            }
+            let place = match &saving.at {
+                Some((ci, path)) => std::iter::once(self.collections[*ci].1.name.clone()).chain(path.iter().cloned()).collect::<Vec<_>>().join(" / "),
+                None => "Select a collection".into(),
+            };
+            let muted = |t: &str| Node::Label { text: t.into(), style: Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] };
+            let strong = |t: &str| Node::Label { text: t.into(), style: Style { text_size: Some(TextSize::Sm), bold: true, ..Style::default() }, marks: vec![] };
+            let button = |id: &str, t: &str, primary: bool, enabled: bool| {
+                bx(
+                    Style { padding_x: 14., padding_y: 6., radius: 6., text_size: Some(TextSize::Sm), bold: primary, border: (!primary).then_some(Token::Border), background: (primary && enabled).then_some(Token::Accent), text_color: Some(if !enabled { Token::Muted } else if primary { Token::Bg } else { Token::Text }), hover: enabled.then_some(Hover { background: Some(if primary { Token::Accent } else { Token::SurfaceCard }), text_color: None }), ..Style::default() },
+                    vec![label_node(t)],
+                    enabled.then_some(id),
+                    "",
+                )
+            };
+            let ready = saving.at.is_some() && !saving.name.trim().is_empty();
+            let card = bx(
+                Style { width: Some(520.), gap: 14., padding_x: 20., padding_y: 18., radius: 10., background: Some(Token::SurfaceCard), border: Some(Token::Border), ..Style::default() },
+                vec![
+                    bx(Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Between), ..Style::default() }, vec![
+                        Node::Label { text: "Save request".into(), style: Style { text_size: Some(TextSize::Base), bold: true, ..Style::default() }, marks: vec![] },
+                        bx(Style { padding_x: 4., padding_y: 4., radius: 4., hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() }, vec![Node::Icon { name: "close".into(), color: Some(Token::Muted), size: Some(16.) }], Some("save-cancel"), ""),
+                    ], None, ""),
+                    bx(Style { gap: 6., ..Style::default() }, vec![
+                        strong("Request name"),
+                        Node::Input { id: "save-name".into(), value: saving.name.clone(), placeholder: String::new(), style: Style { full_width: true, ..Style::default() }, change: Some("save-name".into()), submit: ready.then(|| "save-do".into()), multiline: false },
+                    ], None, ""),
+                    bx(Style { gap: 6., ..Style::default() }, vec![
+                        bx(Style { direction: Direction::Row, gap: 6., ..Style::default() }, vec![strong("Save to"), muted(&place)], None, ""),
+                        bx(Style { border: Some(Token::Border), radius: 6., ..Style::default() }, vec![
+                            bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., padding_x: 10., padding_y: 6., ..Style::default() }, vec![
+                                Node::Icon { name: "search".into(), color: Some(Token::Muted), size: Some(16.) },
+                                Node::Input { id: "save-filter".into(), value: saving.filter.clone(), placeholder: "Search for collection or folder".into(), style: Style { grow: true, ..Style::default() }, change: Some("save-filter".into()), submit: None, multiline: false },
+                            ], None, ""),
+                            Node::Scroll { id: "save-places".into(), style: Style { max_height: Some(260.), padding_x: 4., padding_y: 4., ..Style::default() }, children: rows, lazy: false },
+                        ], None, ""),
+                    ], None, ""),
+                    bx(Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Between), ..Style::default() }, vec![
+                        bx(Style { padding_x: 6., padding_y: 6., radius: 6., text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() }, vec![label_node("New collection")], Some("save-new-collection"), ""),
+                        bx(Style { direction: Direction::Row, gap: 8., ..Style::default() }, vec![button("save-do", "Save", true, ready), button("save-cancel", "Cancel", false, true)], None, ""),
+                    ], None, ""),
+                ],
+                None,
+                "",
+            );
+            // Over the whole page, so nothing behind it takes a click while it is open.
+            Node::Box {
+                style: Style { absolute: true, top: Some(0.), right: Some(0.), bottom: Some(0.), left: Some(0.), float: true, direction: Direction::Row, justify: Some(Place::Center), padding_y: 48., ..Style::default() },
+                children: vec![bx(Style::default(), vec![card], None, "")],
+                click: None,
+                value: String::new(),
+                copy: None,
+                tip: None,
+                keys: vec![Key { keys: "escape".into(), event: "save-cancel".into() }],
+                pick: None,
+            }
         }
 
         fn request_page(&self, main: &mut Vec<Node>, c: &Collection, r: &Request, answer: Option<&Result<Answer, String>>) {
@@ -796,7 +926,60 @@ mod glue {
             match id {
                 "new-menu" | "lang-menu" => {}
                 "collection-tab" => self.collection_tab = ["overview", "auth", "variables"].into_iter().find(|t| *t == value).unwrap_or("overview"),
-                "new-http" | "open-add" => self.new_request(Kind::Http),
+                "new-http" => self.new_request(Kind::Http),
+                "open-add" => {
+                    self.drafts.requests.push(Request::new("Untitled Request"));
+                    self.open(Open::Draft(self.drafts.requests.len() - 1));
+                }
+                "save-ask" => {
+                    if let Some(Open::Draft(i)) = self.current() {
+                        let name = self.drafts.requests[i].name.clone();
+                        self.saving = Some(Saving { draft: i, name, filter: String::new(), at: None });
+                    }
+                }
+                "save-name" | "save-filter" | "save-at" | "save-new-collection" => {
+                    let picked = match id {
+                        "save-at" => match self.item(value) {
+                            Some(Item::Collection(ci)) => Some((ci, Vec::new())),
+                            Some(Item::Folder(ci, path)) => Some((ci, path)),
+                            _ => None,
+                        },
+                        "save-new-collection" => {
+                            let n = (1..).find(|n| { let name = if *n == 1 { "New collection".to_owned() } else { format!("New collection {n}") }; !self.collections.iter().any(|(_, c)| c.name == name) }).unwrap_or(1);
+                            let name = if n == 1 { "New collection".to_owned() } else { format!("New collection {n}") };
+                            Some((self.add(Collection { name, auth: Auth::None, ..Default::default() }), Vec::new()))
+                        }
+                        _ => None,
+                    };
+                    if let Some(saving) = &mut self.saving {
+                        match id {
+                            "save-name" => saving.name = value.to_owned(),
+                            "save-filter" => saving.filter = value.to_owned(),
+                            _ => saving.at = picked.or(saving.at.take()),
+                        }
+                    }
+                }
+                "save-cancel" => self.saving = None,
+                "save-do" => {
+                    let Some(Saving { draft, mut name, at: Some((ci, folder)), .. }) = self.saving.take() else { return };
+                    // Enter in the name field sends the name as typed, even within the pause after typing.
+                    if !value.is_empty() {
+                        name = value.to_owned();
+                    }
+                    let Some(mut r) = self.drafts.requests.get(draft).cloned() else { return };
+                    r.name = if name.trim().is_empty() { r.name } else { name.trim().to_owned() };
+                    r.folder = folder;
+                    self.collections[ci].1.requests.push(r);
+                    self.save(ci);
+                    let saved = Open::Request(ci, self.collections[ci].1.requests.len() - 1);
+                    // The draft's tab now shows the saved request, its answer kept.
+                    for (o, _) in &mut self.tabs {
+                        if *o == Open::Draft(draft) {
+                            *o = saved;
+                        }
+                    }
+                    self.open(saved);
+                }
                 "new-graphql" => self.new_request(Kind::Graphql),
                 "import" => self.import(value),
                 "tree" => match self.item(value) {
