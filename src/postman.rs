@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use crate::model::{Auth, BodyMode, Collection, Kind, Kv, Request};
+use crate::model::{Auth, BodyMode, Collection, Kind, Kv, RAW, Request};
 
 const SCHEMA: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
 
@@ -74,8 +74,12 @@ fn request(name: String, folder: &[String], r: &Value, left_out: &mut Vec<String
     match str_of(body, "mode") {
         Some("raw") => {
             req.body = text_of(&body["raw"]);
-            let json = body["options"]["raw"]["language"].as_str() == Some("json") || serde_json::from_str::<Value>(&req.body).is_ok();
-            req.body_mode = if json { BodyMode::Json } else { BodyMode::Text };
+            let language = body["options"]["raw"]["language"].as_str();
+            req.body_mode = match RAW.iter().find(|r| Some(r.2) == language) {
+                Some(r) => r.0,
+                None if serde_json::from_str::<Value>(&req.body).is_ok() => BodyMode::Json,
+                None => BodyMode::Text,
+            };
         }
         Some("urlencoded") => {
             req.body_mode = BodyMode::Form;
@@ -166,8 +170,8 @@ pub fn export(c: &Collection) -> String {
         match r.body_mode {
             _ if r.kind == Kind::Graphql => request["body"] = json!({ "mode": "graphql", "graphql": { "query": r.query, "variables": r.variables } }),
             BodyMode::None => {}
-            BodyMode::Json | BodyMode::Text => {
-                let language = if r.body_mode == BodyMode::Json { "json" } else { "text" };
+            m @ (BodyMode::Json | BodyMode::Text | BodyMode::Javascript | BodyMode::Html | BodyMode::Xml) => {
+                let language = m.raw().map_or("text", |r| r.2);
                 request["body"] = json!({ "mode": "raw", "raw": r.body, "options": { "raw": { "language": language } } });
             }
             BodyMode::Form => request["body"] = json!({ "mode": "urlencoded", "urlencoded": r.form.iter().map(kv_json).collect::<Vec<_>>() }),
@@ -230,6 +234,13 @@ fn text_of(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_raw_body_keeps_its_language() {
+        let r = Request { method: "POST".into(), body_mode: BodyMode::Xml, body: "<a/>".into(), ..Request::new("x") };
+        let (back, _) = import(&export(&Collection { name: "c".into(), requests: vec![r], ..Default::default() })).unwrap();
+        assert_eq!((back.requests[0].body_mode, back.requests[0].wire(&back).unwrap().1.iter().any(|(k, v)| k == "Content-Type" && v == "application/xml")), (BodyMode::Xml, true));
+    }
 
     const FILE: &str = r#"{
       "info": { "name": "Shop", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
