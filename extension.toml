@@ -1,0 +1,22 @@
+id = "api-client"
+name = "API Client"
+version = "0.1.0"
+schema_version = 1
+# HTTP requests, reading its own files, save dialogs and text with several lines need Portix 0.1.12.
+min_portix = "0.1.12"
+authors = ["Portix"]
+description = "Send HTTP requests and read the answers: status, time, headers and body. Keep requests in collections with {{variables}}, and import and export Postman collections (format v2.1)."
+repository = "https://github.com/chimeramutate/portix-api-client"
+
+[views.requests]
+label = "API Client"
+icon = "icons/api.svg"
+
+# Keeps your collections on this computer, readable by you only.
+[[capabilities]]
+kind = "storage"
+
+# Sends each request you send, to the address you give it.
+[[capabilities]]
+kind = "network"
+origin = "*"
