@@ -81,7 +81,7 @@ impl Auth {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BodyMode {
     #[default]
@@ -89,32 +89,54 @@ pub enum BodyMode {
     Json,
     Text,
     Form,
+    Javascript,
+    Html,
+    Xml,
 }
 
-pub const BODIES: [&str; 4] = ["None", "JSON", "Text", "Form URL Encoded"];
+/// The languages of a raw body, as Postman lists them: label, Postman's name and Content-Type.
+pub const RAW: [(BodyMode, &str, &str, &str); 5] = [
+    (BodyMode::Text, "Text", "text", "text/plain"),
+    (BodyMode::Javascript, "JavaScript", "javascript", "application/javascript"),
+    (BodyMode::Json, "JSON", "json", "application/json"),
+    (BodyMode::Html, "HTML", "html", "text/html"),
+    (BodyMode::Xml, "XML", "xml", "application/xml"),
+];
 
 impl BodyMode {
-    pub fn label(&self) -> &'static str {
-        BODIES[match self {
-            BodyMode::None => 0,
-            BodyMode::Json => 1,
-            BodyMode::Text => 2,
-            BodyMode::Form => 3,
-        }]
+    /// Its row in `RAW`, for a raw body.
+    pub fn raw(self) -> Option<&'static (BodyMode, &'static str, &'static str, &'static str)> {
+        RAW.iter().find(|r| r.0 == self)
+    }
+}
+
+/// What a request speaks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    Http,
+    /// A query and variables, sent as JSON in a POST.
+    Graphql,
+}
+
+pub const KINDS: [&str; 2] = ["HTTP", "GraphQL"];
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        KINDS[self as usize]
     }
 
-    pub fn from_label(label: &str) -> BodyMode {
-        match label {
-            "JSON" => BodyMode::Json,
-            "Text" => BodyMode::Text,
-            "Form URL Encoded" => BodyMode::Form,
-            _ => BodyMode::None,
-        }
+    pub fn from_label(label: &str) -> Kind {
+        if label == KINDS[1] { Kind::Graphql } else { Kind::Http }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
+    /// Saved before kinds existed: HTTP.
+    #[serde(default)]
+    pub kind: Kind,
     pub name: String,
     /// The folders it sits in, outermost first, as in Postman.
     #[serde(default)]
@@ -137,11 +159,17 @@ pub struct Request {
     /// For Form URL Encoded.
     #[serde(default)]
     pub form: Vec<Kv>,
+    /// GraphQL's query, and its variables as JSON.
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub variables: String,
 }
 
 impl Request {
     pub fn new(name: &str) -> Request {
         Request {
+            kind: Kind::Http,
             name: name.into(),
             folder: Vec::new(),
             method: "GET".into(),
@@ -152,7 +180,14 @@ impl Request {
             body_mode: BodyMode::None,
             body: String::new(),
             form: Vec::new(),
+            query: String::new(),
+            variables: String::new(),
         }
+    }
+
+    /// A GraphQL request: always a POST, with no variables yet.
+    pub fn new_graphql(name: &str) -> Request {
+        Request { kind: Kind::Graphql, method: "POST".into(), variables: "{}".into(), ..Request::new(name) }
     }
 
     /// Its folders, then its name.
@@ -189,12 +224,12 @@ impl Request {
         if let Some((n, v)) = auth.header().filter(|(n, _)| !has(&headers, n)) {
             headers.push((n, v));
         }
-        let (body, kind) = match self.body_mode {
+        let graphql = self.kind == Kind::Graphql;
+        let (body, kind) = if graphql { (format!("{}\n{}", self.query, self.variables), Some("application/json")) } else { match self.body_mode {
             BodyMode::None => (String::new(), None),
-            BodyMode::Json => (self.body.clone(), Some("application/json")),
-            BodyMode::Text => (self.body.clone(), Some("text/plain")),
+            m @ (BodyMode::Json | BodyMode::Text | BodyMode::Javascript | BodyMode::Html | BodyMode::Xml) => (self.body.clone(), m.raw().map(|r| r.3)),
             BodyMode::Form => (self.form.iter().filter(|p| p.on).map(|p| format!("{}={}", encode(&p.key), encode(&p.value))).collect::<Vec<_>>().join("&"), Some("application/x-www-form-urlencoded")),
-        };
+        } };
         if let Some(kind) = kind.filter(|_| !has(&headers, "content-type")) {
             headers.push(("Content-Type".into(), kind.into()));
         }
@@ -204,8 +239,19 @@ impl Request {
         if !missing.is_empty() {
             return Err(format!("No value for {}. Add it to the collection's variables.", missing.iter().map(|k| format!("{{{{{k}}}}}")).collect::<Vec<_>>().join(", ")));
         }
-        Ok((fill(&self.url, &vars), headers.into_iter().map(|(n, v)| (fill(&n, &vars), fill(&v, &vars))).collect(), fill(&body, &vars)))
+        let body = if graphql { graphql_body(&fill(&self.query, &vars), &fill(&self.variables, &vars))? } else { fill(&body, &vars) };
+        Ok((fill(&self.url, &vars), headers.into_iter().map(|(n, v)| (fill(&n, &vars), fill(&v, &vars))).collect(), body))
     }
+}
+
+/// `{"query": …, "variables": …}`; no variables count as `{}`.
+fn graphql_body(query: &str, variables: &str) -> Result<String, String> {
+    let variables: serde_json::Value = if variables.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(variables).map_err(|e| format!("The variables are not valid JSON: {e}"))?
+    };
+    Ok(serde_json::json!({ "query": query, "variables": variables }).to_string())
 }
 
 pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
@@ -308,9 +354,64 @@ pub fn reason(status: u16) -> &'static str {
     }
 }
 
+/// `label` lowercased, with each run of digits as a number, for sorting.
+/// The JSON laid out with two-space indents, or None when it is not JSON.
+pub fn beautify(body: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| serde_json::to_string_pretty(&v).ok())
+}
+
+pub fn natural(label: &str) -> Vec<(u64, String)> {
+    let mut parts = Vec::new();
+    let mut rest = label.to_lowercase();
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        let (head, tail) = if digits > 0 { rest.split_at(digits) } else { rest.split_at(rest.find(|c: char| c.is_ascii_digit()).unwrap_or(rest.len())) };
+        parts.push(if digits > 0 { (head.parse().unwrap_or(u64::MAX), String::new()) } else { (0, head.to_owned()) });
+        rest = tail.to_owned();
+    }
+    parts
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_sort_with_numbers_in_order() {
+        let mut names = ["Request 10", "request 2", "Health check", "Request 1"];
+        names.sort_by_key(|n| natural(n));
+        assert_eq!(names, ["Health check", "Request 1", "request 2", "Request 10"]);
+    }
+
+    #[test]
+    fn a_saved_request_without_a_kind_is_http() {
+        let r: Request = serde_json::from_str(r#"{"name":"a","method":"GET","url":"http://x"}"#).unwrap();
+        assert_eq!(r.kind, Kind::Http);
+    }
+
+    #[test]
+    fn graphql_goes_as_post_json_with_query_and_variables() {
+        let c = Collection { variables: vec![Kv::new("id", "7")], ..Default::default() };
+        let mut r = Request::new_graphql("q");
+        r.url = "http://x/graphql".into();
+        r.query = "query($id: ID!) { user(id: $id) { name } }".into();
+        r.variables = r#"{"id": "{{id}}"}"#.into();
+        let (url, headers, body) = r.wire(&c).unwrap();
+        assert_eq!(url, "http://x/graphql");
+        assert!(headers.contains(&("Content-Type".into(), "application/json".into())));
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["variables"]["id"], "7");
+        assert!(v["query"].as_str().unwrap().contains("user(id: $id)"));
+    }
+
+    #[test]
+    fn graphql_variables_that_are_not_json_send_nothing() {
+        let mut r = Request::new_graphql("q");
+        r.url = "http://x".into();
+        r.variables = "{id: 7".into();
+        assert!(r.wire(&Collection::default()).unwrap_err().contains("not valid JSON"));
+    }
 
     #[test]
     fn params_follow_the_url_and_off_ones_stay_aside() {
@@ -346,6 +447,12 @@ mod tests {
         let vars = vec![("host".to_owned(), "api.example.com".to_owned())];
         assert_eq!(fill("https://{{host}}/{{ id }}", &vars), "https://api.example.com/{{ id }}");
         assert_eq!(fill("{{open", &vars), "{{open");
+    }
+
+    #[test]
+    fn json_is_laid_out_in_its_order() {
+        assert_eq!(beautify(r#"{"b":1,"a":[2]}"#).unwrap(), "{\n  \"b\": 1,\n  \"a\": [\n    2\n  ]\n}");
+        assert_eq!(beautify("{name}"), None);
     }
 
     #[test]

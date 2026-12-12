@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use crate::model::{Auth, BodyMode, Collection, Kv, Request};
+use crate::model::{Auth, BodyMode, Collection, Kind, Kv, RAW, Request};
 
 const SCHEMA: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
 
@@ -74,17 +74,27 @@ fn request(name: String, folder: &[String], r: &Value, left_out: &mut Vec<String
     match str_of(body, "mode") {
         Some("raw") => {
             req.body = text_of(&body["raw"]);
-            let json = body["options"]["raw"]["language"].as_str() == Some("json") || serde_json::from_str::<Value>(&req.body).is_ok();
-            req.body_mode = if json { BodyMode::Json } else { BodyMode::Text };
+            let language = body["options"]["raw"]["language"].as_str();
+            req.body_mode = match RAW.iter().find(|r| Some(r.2) == language) {
+                Some(r) => r.0,
+                None if serde_json::from_str::<Value>(&req.body).is_ok() => BodyMode::Json,
+                None => BodyMode::Text,
+            };
         }
         Some("urlencoded") => {
             req.body_mode = BodyMode::Form;
             req.form = list(body, "urlencoded").iter().filter_map(|p| kv(p, "key")).collect();
         }
         Some("graphql") => {
-            req.body_mode = BodyMode::Json;
-            let variables = serde_json::from_str::<Value>(body["graphql"]["variables"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
-            req.body = serde_json::to_string_pretty(&json!({ "query": body["graphql"]["query"], "variables": variables })).unwrap_or_default();
+            req.kind = Kind::Graphql;
+            req.method = "POST".into();
+            req.query = text_of(&body["graphql"]["query"]);
+            // A string in Postman's own files, an object in some others.
+            req.variables = match &body["graphql"]["variables"] {
+                Value::Null => "{}".into(),
+                Value::String(v) => v.clone(),
+                v => serde_json::to_string_pretty(v).unwrap_or_default(),
+            };
         }
         Some("formdata") => left_out.push("form-data bodies".into()),
         Some("file") => left_out.push("file bodies".into()),
@@ -158,9 +168,10 @@ pub fn export(c: &Collection) -> String {
             request["auth"] = a;
         }
         match r.body_mode {
+            _ if r.kind == Kind::Graphql => request["body"] = json!({ "mode": "graphql", "graphql": { "query": r.query, "variables": r.variables } }),
             BodyMode::None => {}
-            BodyMode::Json | BodyMode::Text => {
-                let language = if r.body_mode == BodyMode::Json { "json" } else { "text" };
+            m @ (BodyMode::Json | BodyMode::Text | BodyMode::Javascript | BodyMode::Html | BodyMode::Xml) => {
+                let language = m.raw().map_or("text", |r| r.2);
                 request["body"] = json!({ "mode": "raw", "raw": r.body, "options": { "raw": { "language": language } } });
             }
             BodyMode::Form => request["body"] = json!({ "mode": "urlencoded", "urlencoded": r.form.iter().map(kv_json).collect::<Vec<_>>() }),
@@ -224,6 +235,13 @@ fn text_of(v: &Value) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_raw_body_keeps_its_language() {
+        let r = Request { method: "POST".into(), body_mode: BodyMode::Xml, body: "<a/>".into(), ..Request::new("x") };
+        let (back, _) = import(&export(&Collection { name: "c".into(), requests: vec![r], ..Default::default() })).unwrap();
+        assert_eq!((back.requests[0].body_mode, back.requests[0].wire(&back).unwrap().1.iter().any(|(k, v)| k == "Content-Type" && v == "application/xml")), (BodyMode::Xml, true));
+    }
+
     const FILE: &str = r#"{
       "info": { "name": "Shop", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
       "auth": { "type": "bearer", "bearer": [{ "key": "token", "value": "{{token}}" }] },
@@ -278,6 +296,16 @@ mod tests {
         let file: Value = serde_json::from_str(&export(&c)).unwrap();
         assert_eq!(file["info"]["schema"], SCHEMA);
         assert_eq!(file["item"][0]["item"][1]["item"][0]["name"], "Create user", "folders are rebuilt");
+    }
+
+    #[test]
+    fn graphql_imports_as_graphql_and_exports_back() {
+        let text = r#"{"info":{"name":"G","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},"item":[{"name":"q","request":{"method":"POST","url":"http://x/graphql","body":{"mode":"graphql","graphql":{"query":"{ me { id } }","variables":"{\"a\":1}"}}}}]}"#;
+        let (c, _) = import(text).unwrap();
+        let r = &c.requests[0];
+        assert_eq!((r.kind, r.query.as_str(), r.variables.as_str()), (Kind::Graphql, "{ me { id } }", "{\"a\":1}"));
+        let (again, _) = import(&export(&c)).unwrap();
+        assert_eq!(again.requests[0], *r);
     }
 
     #[test]
