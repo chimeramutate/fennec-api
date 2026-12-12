@@ -12,15 +12,17 @@ mod glue {
 
     use portix_extension::guest::portix::extension::{files, http, storage};
     use portix_extension::guest::{Guest, export_extension};
-    use portix_extension::ui::{Field, NavGroup, NavItem, Node, Pair, Row, Tab, TextStyle};
+    use portix_extension::ui::{Field, Node, Pair, Row, Status, Tab, TextStyle, TreeItem};
 
-    use crate::model::{self, Auth, BodyMode, Collection, Kv, Request};
+    use crate::model::{self, Auth, BodyMode, Collection, Kind, Kv, Request};
     use crate::postman;
 
     /// The private file of each collection, in the order shown.
     const KEY: &str = "collections";
     /// The most of an answer's body shown; the rest is cut.
     const SHOWN: usize = 1 << 20;
+    /// The body kinds as their radios say them, in Postman's words.
+    const BODY_CHOICES: [(BodyMode, &str); 4] = [(BodyMode::None, "none"), (BodyMode::Form, "x-www-form-urlencoded"), (BodyMode::Json, "JSON"), (BodyMode::Text, "text")];
 
     struct Answer {
         status: u16,
@@ -29,35 +31,45 @@ mod glue {
         body: String,
     }
 
+    /// What an open tab shows.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Open {
+        Request(usize, usize),
+        Settings(usize),
+    }
+
     struct State {
         loaded: bool,
         /// (file name, collection), in the order shown.
         collections: Vec<(String, Collection)>,
-        /// (collection, request) open.
-        open: Option<(usize, usize)>,
-        /// The collection's own page in place of the request.
-        settings: bool,
-        /// The request's tab: params, auth, headers or body.
+        /// The open tabs, each with the last answer of its request.
+        tabs: Vec<(Open, Option<Result<Answer, String>>)>,
+        active: Option<usize>,
+        /// The request's tab: params, body, headers, auth, query or variables.
         tab: &'static str,
         /// The answer's tab: body or headers.
         answer_tab: &'static str,
-        answer: Option<Result<Answer, String>>,
         notice: Option<(String, bool)>,
         /// The collection asked about before it is deleted.
         dropping: Option<usize>,
+        /// The request asked about before it is deleted.
+        dropping_request: Option<(usize, usize)>,
+        /// The open request's name is being edited, picked from its menu.
+        renaming: bool,
     }
 
     thread_local! {
         static STATE: RefCell<State> = RefCell::new(State {
             loaded: false,
             collections: Vec::new(),
-            open: None,
-            settings: false,
+            tabs: Vec::new(),
+            active: None,
             tab: "params",
             answer_tab: "body",
-            answer: None,
             notice: None,
             dropping: None,
+            dropping_request: None,
+            renaming: false,
         });
     }
 
@@ -75,6 +87,47 @@ mod glue {
         Node::Form { id: id.into(), fields, submit: String::new(), inline: false, change: Some(id.into()) }
     }
 
+    /// The short tag and its tone shown before a request's name.
+    fn tag(r: &Request) -> (&'static str, Option<Status>) {
+        if r.kind == Kind::Graphql {
+            return ("GQL", None);
+        }
+        match r.method.as_str() {
+            "GET" => ("GET", Some(Status::Ok)),
+            "POST" => ("POST", Some(Status::Warning)),
+            "PUT" => ("PUT", Some(Status::Warning)),
+            "PATCH" => ("PTCH", Some(Status::Warning)),
+            "DELETE" => ("DEL", Some(Status::Error)),
+            "HEAD" => ("HEAD", None),
+            _ => ("OPT", None),
+        }
+    }
+
+    /// The request tabs for a kind of request.
+    fn request_tabs(kind: Kind) -> [&'static str; 4] {
+        match kind {
+            Kind::Http => ["params", "body", "headers", "auth"],
+            Kind::Graphql => ["query", "variables", "headers", "auth"],
+        }
+    }
+
+    /// Puts a leaf under the folder path `folder` in `items`, making folders on the way.
+    fn place(items: &mut Vec<TreeItem>, ci: usize, folder: &[String], depth: usize, leaf: TreeItem) {
+        let Some(name) = folder.get(depth) else {
+            items.push(leaf);
+            return;
+        };
+        let id = format!("{ci}/f/{}", folder[..=depth].join("/"));
+        let at = match items.iter().position(|i| i.id == id) {
+            Some(at) => at,
+            None => {
+                items.push(TreeItem { id, label: name.clone(), open: true, ..Default::default() });
+                items.len() - 1
+            }
+        };
+        place(&mut items[at].children, ci, folder, depth + 1, leaf);
+    }
+
     impl State {
         fn load(&mut self) {
             self.loaded = true;
@@ -86,11 +139,9 @@ mod glue {
                     Some((n, serde_json::from_str(&text).ok()?))
                 })
                 .collect();
-            self.open_first();
-        }
-
-        fn open_first(&mut self) {
-            self.open = self.collections.iter().position(|(_, c)| !c.requests.is_empty()).map(|c| (c, 0));
+            if let Some(ci) = self.collections.iter().position(|(_, c)| !c.requests.is_empty()) {
+                self.open(Open::Request(ci, 0));
+            }
         }
 
         /// Writes collection `ci` and the list; a failure is said.
@@ -116,38 +167,94 @@ mod glue {
             ci
         }
 
+        fn current(&self) -> Option<Open> {
+            self.active.and_then(|i| self.tabs.get(i)).map(|(o, _)| *o)
+        }
+
+        fn request(&self, open: Open) -> Option<(&Collection, &Request)> {
+            let Open::Request(ci, ri) = open else { return None };
+            let c = &self.collections.get(ci)?.1;
+            Some((c, c.requests.get(ri)?))
+        }
+
+        /// Opens `open` in a tab, or goes to the tab already showing it.
+        fn open(&mut self, open: Open) {
+            let i = match self.tabs.iter().position(|(o, _)| *o == open) {
+                Some(i) => i,
+                None => {
+                    self.tabs.push((open, None));
+                    self.tabs.len() - 1
+                }
+            };
+            self.active = Some(i);
+            self.renaming = false;
+            if let Some((_, r)) = self.request(open) {
+                let tabs = request_tabs(r.kind);
+                if !tabs.contains(&self.tab) {
+                    self.tab = tabs[0];
+                }
+            }
+        }
+
+        fn close(&mut self, i: usize) {
+            if i >= self.tabs.len() {
+                return;
+            }
+            self.tabs.remove(i);
+            self.active = match self.active {
+                _ if self.tabs.is_empty() => None,
+                Some(a) if a > i || a == self.tabs.len() => Some(a - 1),
+                a => a,
+            };
+            if let Some(open) = self.current() {
+                self.open(open);
+            }
+        }
+
+        /// Closes the tabs `gone` picks and moves the others with `shift`, after a delete.
+        fn forget(&mut self, gone: impl Fn(Open) -> bool, shift: impl Fn(Open) -> Open) {
+            let active = self.current();
+            self.tabs.retain(|(o, _)| !gone(*o));
+            for (o, _) in &mut self.tabs {
+                *o = shift(*o);
+            }
+            let kept = active.filter(|o| !gone(*o)).map(&shift);
+            self.active = kept.and_then(|o| self.tabs.iter().position(|(t, _)| *t == o)).or((!self.tabs.is_empty()).then_some(0));
+        }
+
         /// Changes the open request and keeps it.
         fn edit(&mut self, change: impl FnOnce(&mut Request)) {
-            let Some((ci, ri)) = self.open else { return };
+            let Some(Open::Request(ci, ri)) = self.current() else { return };
             let Some(r) = self.collections.get_mut(ci).and_then(|(_, c)| c.requests.get_mut(ri)) else { return };
             change(r);
             self.save(ci);
         }
 
-        /// Changes the open request's collection and keeps it.
+        /// The collection of the open tab.
+        fn collection_index(&self) -> Option<usize> {
+            match self.current()? {
+                Open::Request(ci, _) | Open::Settings(ci) => Some(ci),
+            }
+        }
+
         fn edit_collection(&mut self, change: impl FnOnce(&mut Collection)) {
-            let Some((ci, _)) = self.open else { return };
+            let Some(ci) = self.collection_index() else { return };
             change(&mut self.collections[ci].1);
             self.save(ci);
         }
 
-        fn show(&mut self, open: Option<(usize, usize)>) {
-            self.open = open;
-            self.answer = None;
-            self.settings = false;
-        }
-
-        fn new_request(&mut self) {
-            let ci = match self.open {
-                Some((ci, _)) => ci,
+        fn new_request(&mut self, kind: Kind) {
+            let ci = match self.collection_index() {
+                Some(ci) => ci,
+                None if !self.collections.is_empty() => 0,
                 None => self.add(Collection { name: "My requests".into(), auth: Auth::None, ..Default::default() }),
             };
             let c = &mut self.collections[ci].1;
-            c.requests.push(Request::new(&format!("Request {}", c.requests.len() + 1)));
+            let name = format!("Request {}", c.requests.len() + 1);
+            c.requests.push(if kind == Kind::Graphql { Request::new_graphql(&name) } else { Request::new(&name) });
             let ri = c.requests.len() - 1;
-            self.show(Some((ci, ri)));
-            self.tab = "params";
             self.save(ci);
+            self.open(Open::Request(ci, ri));
         }
 
         fn import(&mut self, text: &str) {
@@ -155,7 +262,7 @@ mod glue {
                 Ok((c, left_out)) => {
                     let (name, count) = (c.name.clone(), c.requests.len());
                     let ci = self.add(c);
-                    self.show((count > 0).then_some((ci, 0)));
+                    self.open(if count > 0 { Open::Request(ci, 0) } else { Open::Settings(ci) });
                     let mut said = format!("Imported {count} request{} from {name}.", if count == 1 { "" } else { "s" });
                     if !left_out.is_empty() {
                         said += &format!(" Left out, as this extension has no place for them: {}.", left_out.join(", "));
@@ -167,27 +274,37 @@ mod glue {
         }
 
         fn send(&mut self) {
-            let Some((ci, ri)) = self.open else { return };
-            let c = &self.collections[ci].1;
-            let r = &c.requests[ri];
-            self.answer = Some(r.wire(c).and_then(|(url, headers, body)| {
+            let Some(open) = self.current() else { return };
+            let Some((c, r)) = self.request(open) else { return };
+            let method = if r.kind == Kind::Graphql { "POST".to_owned() } else { r.method.clone() };
+            let answer = r.wire(c).and_then(|(url, headers, body)| {
                 let headers = headers.into_iter().map(|(name, value)| http::Header { name, value }).collect();
-                http::send(&http::Request { method: r.method.clone(), url, headers, body }).map(|a| Answer {
+                http::send(&http::Request { method, url, headers, body }).map(|a| Answer {
                     status: a.status,
                     millis: a.millis,
                     headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(),
                     body: a.body,
                 })
-            }));
+            });
+            if let Some(i) = self.active {
+                self.tabs[i].1 = Some(answer);
+            }
         }
 
-        fn delete_request(&mut self) {
-            let Some((ci, ri)) = self.open else { return };
-            let c = &mut self.collections[ci].1;
-            c.requests.remove(ri);
-            let left = c.requests.len();
-            self.show((left > 0).then(|| (ci, ri.min(left - 1))));
+        fn delete_request(&mut self, ci: usize, ri: usize) {
+            if self.collections.get(ci).is_none_or(|(_, c)| ri >= c.requests.len()) {
+                return;
+            }
+            let name = self.collections[ci].1.requests.remove(ri).name;
+            self.forget(
+                |o| o == Open::Request(ci, ri),
+                |o| match o {
+                    Open::Request(c, r) if c == ci && r > ri => Open::Request(c, r - 1),
+                    o => o,
+                },
+            );
             self.save(ci);
+            self.notice = Some((format!("Deleted {name}."), false));
         }
 
         fn drop_collection(&mut self, ci: usize) {
@@ -196,9 +313,14 @@ mod glue {
             }
             let (file, c) = self.collections.remove(ci);
             let _ = files::remove(&file);
-            self.open_first();
-            self.answer = None;
-            self.settings = false;
+            self.forget(
+                |o| matches!(o, Open::Request(c, _) | Open::Settings(c) if c == ci),
+                |o| match o {
+                    Open::Request(c, r) if c > ci => Open::Request(c - 1, r),
+                    Open::Settings(c) if c > ci => Open::Settings(c - 1),
+                    o => o,
+                },
+            );
             self.notice = Some(match self.save_list() {
                 Ok(()) => (format!("Deleted {}.", c.name), false),
                 Err(e) => (format!("Could not save: {e}"), true),
@@ -206,39 +328,69 @@ mod glue {
         }
 
         fn view(&self) -> Node {
-            let mut side = vec![Node::row(vec![
-                Node::Button { id: "new".into(), label: "New request".into(), primary: true },
+            let mut side = vec![
+                Node::row(vec![
+                    Node::Button { id: "new-http".into(), label: "New HTTP".into(), primary: false },
+                    Node::Button { id: "new-graphql".into(), label: "New GraphQL".into(), primary: false },
+                ]),
                 Node::File { id: "import".into(), label: "Import Postman…".into(), read: true },
-            ])];
+            ];
             if self.collections.is_empty() {
-                side.push(Node::text("No requests yet.", TextStyle::Muted));
+                side.push(Node::text("No collections yet.", TextStyle::Muted));
             } else {
-                let groups = self
+                let items = self
                     .collections
                     .iter()
                     .enumerate()
-                    .map(|(ci, (_, c))| NavGroup {
-                        label: c.name.clone(),
-                        items: c
-                            .requests
-                            .iter()
-                            .enumerate()
-                            .map(|(ri, r)| NavItem { id: format!("{ci}/{ri}"), label: format!("{}  {}", r.method, r.path().join(" / ")) })
-                            .collect(),
+                    .map(|(ci, (_, c))| {
+                        let mut children = vec![TreeItem { id: format!("{ci}/settings"), label: "Settings".into(), ..Default::default() }];
+                        for (ri, r) in c.requests.iter().enumerate() {
+                            let (tag, tone) = tag(r);
+                            place(&mut children, ci, &r.folder, 0, TreeItem { id: format!("{ci}/{ri}"), label: r.name.clone(), tag: tag.into(), tone, menu: vec!["Rename".into(), "Delete".into()], ..Default::default() });
+                        }
+                        TreeItem { id: format!("c{ci}"), label: c.name.clone(), children, open: true, ..Default::default() }
                     })
                     .collect();
-                side.push(Node::Nav { id: "open".into(), groups, selected: self.open.map(|(c, r)| format!("{c}/{r}")) });
+                let selected = self.current().map(|o| match o {
+                    Open::Request(ci, ri) => format!("{ci}/{ri}"),
+                    Open::Settings(ci) => format!("{ci}/settings"),
+                });
+                side.push(Node::Tree { id: "tree".into(), items, selected });
             }
             let mut main = Vec::new();
             if let Some((text, error)) = &self.notice {
                 main.push(Node::text(text.clone(), if *error { TextStyle::Error } else { TextStyle::Muted }));
             }
-            match self.open.and_then(|(ci, ri)| Some((ci, self.collections.get(ci)?.1.requests.get(ri)?))) {
-                Some((ci, _)) if self.settings => self.collection_page(&mut main, &self.collections[ci].1),
-                Some((ci, r)) => self.request_page(&mut main, &self.collections[ci].1, r),
-                None => main.push(Node::Empty {
-                    title: "Send your first request".into(),
-                    text: "Make a new request, or import a collection exported from Postman (format v2.1 or v2.0).".into(),
+            if !self.tabs.is_empty() {
+                let tabs = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (o, _))| Tab {
+                        id: i.to_string(),
+                        label: match (o, self.request(*o)) {
+                            (_, Some((_, r))) => format!("{}  {}", tag(r).0, r.name),
+                            (Open::Settings(ci), _) => format!("{} settings", self.collections.get(*ci).map_or("", |(_, c)| c.name.as_str())),
+                            _ => String::new(),
+                        },
+                    })
+                    .collect();
+                main.push(Node::Tabs { id: "open".into(), tabs, selected: self.active.map(|i| i.to_string()), closable: true, add: Some("New HTTP request".into()) });
+            }
+            match self.current() {
+                Some(Open::Settings(ci)) if ci < self.collections.len() => self.settings_page(&mut main, &self.collections[ci].1),
+                Some(open) if self.request(open).is_some() => {
+                    let (c, r) = self.request(open).unwrap_or_else(|| unreachable!());
+                    let answer = self.active.and_then(|i| self.tabs[i].1.as_ref());
+                    self.request_page(&mut main, c, r, answer);
+                }
+                _ => main.push(Node::Empty {
+                    title: if self.collections.is_empty() { "Send your first request".into() } else { "No request open".into() },
+                    text: if self.collections.is_empty() {
+                        "Make a new HTTP or GraphQL request, or import a collection exported from Postman (format v2.1 or v2.0).".into()
+                    } else {
+                        "Pick a request in the list, or make a new one.".into()
+                    },
                 }),
             }
             if let Some(ci) = self.dropping {
@@ -250,21 +402,26 @@ mod glue {
                     confirm: "Delete".into(),
                 });
             }
+            if let Some((c, r)) = self.dropping_request.and_then(|(ci, ri)| self.request(Open::Request(ci, ri))) {
+                main.push(Node::Confirm {
+                    id: "drop-request".into(),
+                    title: format!("Delete {}?", r.name),
+                    text: format!("It is removed from {}. Export the collection first to keep a copy.", c.name),
+                    confirm: "Delete".into(),
+                });
+            }
             Node::Split { side, main }
         }
 
-        fn request_page(&self, main: &mut Vec<Node>, c: &Collection, r: &Request) {
-            // Where it is (a click opens the collection), its name, and Delete.
-            let mut place = vec![c.name.clone()];
-            place.extend(r.folder.iter().cloned());
+        fn request_page(&self, main: &mut Vec<Node>, c: &Collection, r: &Request, answer: Option<&Result<Answer, String>>) {
+            // The address bar: method, url, Send. The tab names the request; Rename edits it.
+            let method = if r.kind == Kind::Graphql {
+                Node::text("POST", TextStyle::Mono)
+            } else {
+                Node::Select { id: "method".into(), label: String::new(), options: model::METHODS.map(String::from).to_vec(), selected: Some(r.method.clone()) }
+            };
             main.push(Node::row(vec![
-                Node::Button { id: "settings".into(), label: format!("{} ›", place.join(" › ")), primary: false },
-                Node::Form { id: "name".into(), fields: vec![field("name", "", &r.name)], submit: String::new(), inline: true, change: Some("name".into()) },
-                Node::Button { id: "delete".into(), label: "Delete".into(), primary: false },
-            ]));
-            // The address bar: method, url, Send.
-            main.push(Node::row(vec![
-                Node::Select { id: "method".into(), label: String::new(), options: model::METHODS.map(String::from).to_vec(), selected: Some(r.method.clone()) },
+                method,
                 Node::Form {
                     id: "send".into(),
                     fields: vec![Field { placeholder: "https://api.example.com/users".into(), ..field("url", "", &r.url) }],
@@ -273,56 +430,78 @@ mod glue {
                     change: Some("url".into()),
                 },
             ]));
+            if self.renaming {
+                main.push(Node::row(vec![Node::Form {
+                    id: "rename".into(),
+                    fields: vec![Field { placeholder: "Request name".into(), ..field("name", "", &r.name) }],
+                    submit: "Done".into(),
+                    inline: true,
+                    change: Some("name".into()),
+                }]));
+            }
             let count = |label: &str, n: usize| if n == 0 { label.to_owned() } else { format!("{label} ({n})") };
             let params = r.params();
-            let tabs = [
-                ("params", count("Params", params.iter().filter(|p| p.on).count())),
-                ("auth", "Authorization".to_owned()),
-                ("headers", count("Headers", r.headers.iter().filter(|h| h.on).count())),
-                ("body", if r.body_mode == BodyMode::None { "Body".to_owned() } else { format!("Body · {}", r.body_mode.label()) }),
-            ];
-            let tabs = tabs.into_iter().map(|(id, label)| Tab { id: id.into(), label }).collect();
-            main.push(Node::Tabs { id: "tab".into(), tabs, selected: Some(self.tab.into()), closable: false, add: None });
-            match self.tab {
+            let tab = if request_tabs(r.kind).contains(&self.tab) { self.tab } else { request_tabs(r.kind)[0] };
+            let tabs = request_tabs(r.kind)
+                .map(|id| Tab {
+                    id: id.into(),
+                    label: match id {
+                        "params" => count("Params", params.iter().filter(|p| p.on).count()),
+                        "body" => "Body".into(),
+                        "headers" => count("Headers", r.headers.iter().filter(|h| h.on).count()),
+                        "auth" => "Auth".into(),
+                        "query" => "Query".into(),
+                        _ => "Variables".into(),
+                    },
+                })
+                .to_vec();
+            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None }];
+            match tab {
                 "auth" => {
-                    main.push(Node::row(vec![Node::Select { id: "auth".into(), label: "Type".into(), options: model::AUTHS.map(String::from).to_vec(), selected: Some(r.auth.label().into()) }]));
+                    left.push(Node::row(vec![Node::Select { id: "auth".into(), label: "Type".into(), options: model::AUTHS.map(String::from).to_vec(), selected: Some(r.auth.label().into()) }]));
                     match &r.auth {
-                        Auth::Inherit => main.push(Node::text(format!("Uses the auth of {}: {}.", c.name, c.auth.label().to_lowercase()), TextStyle::Muted)),
-                        a => auth_fields(main, "auth-edit", a),
+                        Auth::Inherit => left.push(Node::text(format!("Uses the auth of {}: {}.", c.name, c.auth.label().to_lowercase()), TextStyle::Muted)),
+                        a => auth_fields(&mut left, "auth-edit", a),
                     }
                 }
-                "headers" => main.push(pairs("headers", &r.headers, "Key")),
+                "headers" => left.push(pairs("headers", &r.headers, "Key")),
                 "body" => {
-                    main.push(Node::row(vec![Node::Select { id: "body-mode".into(), label: "Type".into(), options: model::BODIES.map(String::from).to_vec(), selected: Some(r.body_mode.label().into()) }]));
+                    // As Postman picks it: a radio per kind, side by side.
+                    let options = BODY_CHOICES.map(|(_, l)| l.to_owned()).to_vec();
+                    let selected = BODY_CHOICES.iter().find(|(m, _)| *m == r.body_mode).map(|(_, l)| (*l).to_owned());
+                    left.push(Node::Choice { id: "body-mode".into(), options, selected });
                     match r.body_mode {
-                        BodyMode::None => main.push(Node::text("This request has no body.", TextStyle::Muted)),
-                        BodyMode::Form => main.push(pairs("form", &r.form, "Key")),
-                        _ => main.push(live("body", vec![Field { multiline: true, ..field("body", "", &r.body) }])),
+                        BodyMode::None => left.push(Node::text("This request has no body.", TextStyle::Muted)),
+                        BodyMode::Form => left.push(pairs("form", &r.form, "Key")),
+                        _ => left.push(live("body", vec![Field { multiline: true, ..field("body", "", &r.body) }])),
                     }
                 }
-                _ => main.push(pairs("params", &params, "Key")),
+                "query" => left.push(live("query", vec![Field { multiline: true, ..field("query", "", &r.query) }])),
+                "variables" => left.push(live("variables", vec![Field { multiline: true, ..field("variables", "Variables, as JSON", &r.variables) }])),
+                _ => left.push(pairs("params", &params, "Key")),
             }
-            self.answer_part(main);
+            main.push(Node::Panes { left, right: self.answer_pane(answer) });
         }
 
-        /// The answer under the request, as in Postman.
-        fn answer_part(&self, main: &mut Vec<Node>) {
-            let status = match &self.answer {
+        /// The answer beside the request, as in Bruno.
+        fn answer_pane(&self, answer: Option<&Result<Answer, String>>) -> Vec<Node> {
+            let status = match answer {
                 Some(Ok(a)) => Node::text(
                     format!("{} {} · {} ms · {}", a.status, model::reason(a.status), a.millis, model::size(a.body.len())),
                     if a.status >= 400 { TextStyle::Error } else { TextStyle::Body },
                 ),
-                Some(Err(e)) => Node::text(e.clone(), TextStyle::Error),
-                None => Node::text("Send the request to see the response here.", TextStyle::Muted),
+                // A message on its own line, where it can wrap.
+                Some(Err(e)) => return vec![Node::text("Response", TextStyle::Title), Node::text(e.clone(), TextStyle::Error)],
+                None => Node::text("Press Send to see the response here.", TextStyle::Muted),
             };
-            main.push(Node::row(vec![Node::text("Response", TextStyle::Title), status]));
-            let Some(Ok(a)) = &self.answer else { return };
+            let mut right = vec![Node::row(vec![Node::text("Response", TextStyle::Title), status])];
+            let Some(Ok(a)) = answer else { return right };
             let tabs = vec![Tab { id: "body".into(), label: "Body".into() }, Tab { id: "headers".into(), label: format!("Headers ({})", a.headers.len()) }];
-            main.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(self.answer_tab.into()), closable: false, add: None });
+            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(self.answer_tab.into()), closable: false, add: None });
             if self.answer_tab == "headers" {
                 let rows = a.headers.iter().enumerate().map(|(i, (n, v))| Row { id: i.to_string(), cells: vec![n.clone(), v.clone()], status: None }).collect();
-                main.push(Node::Table { id: "answer-headers".into(), columns: vec!["Header".into(), "Value".into()], rows, selected: None, search: None, checked: None, copy: true });
-                return;
+                right.push(Node::Table { id: "answer-headers".into(), columns: vec!["Header".into(), "Value".into()], rows, selected: None, search: None, checked: None, copy: true });
+                return right;
             }
             let mut body = model::pretty(&a.body);
             if body.len() > SHOWN {
@@ -333,15 +512,15 @@ mod glue {
                 body.truncate(cut);
                 body += "\n… cut here: the answer is larger than 1 MB.";
             }
-            main.push(Node::Log { text: body, lines: Vec::new(), columns: Vec::new(), follow: None, older: None });
+            right.push(Node::Viewer { text: body });
+            right
         }
 
-        fn collection_page(&self, main: &mut Vec<Node>, c: &Collection) {
-            main.push(Node::row(vec![Node::Button { id: "back".into(), label: "‹ Back to the request".into(), primary: false }]));
+        fn settings_page(&self, main: &mut Vec<Node>, c: &Collection) {
             main.push(live("collection", vec![field("name", "Collection name", &c.name)]));
             main.push(Node::text("Variables, used as {{key}}", TextStyle::Title));
-            main.push(pairs("variables", &c.variables, "Variable"));
-            main.push(Node::text("Authorization, for requests that inherit it", TextStyle::Title));
+            main.push(pairs("collection-variables", &c.variables, "Variable"));
+            main.push(Node::text("Auth, for requests that inherit it", TextStyle::Title));
             let auths = model::AUTHS[1..].iter().map(|a| a.to_string()).collect();
             main.push(Node::row(vec![Node::Select { id: "collection-auth".into(), label: "Type".into(), options: auths, selected: Some(c.auth.label().into()) }]));
             auth_fields(main, "collection-auth-edit", &c.auth);
@@ -352,7 +531,7 @@ mod glue {
         }
 
         fn event(&mut self, id: &str, value: &str) {
-            if id != "drop" {
+            if !matches!(id, "drop" | "drop-request") {
                 self.notice = None;
             }
             let form: serde_json::Value = serde_json::from_str(value).unwrap_or_default();
@@ -365,19 +544,37 @@ mod glue {
                 a => a.clone(),
             };
             match id {
-                "new" => self.new_request(),
+                "new-http" | "open-add" => self.new_request(Kind::Http),
+                "new-graphql" => self.new_request(Kind::Graphql),
                 "import" => self.import(value),
-                "open" => {
-                    let mut parts = value.split('/').map(|p| p.parse::<usize>().ok());
-                    if let (Some(Some(ci)), Some(Some(ri))) = (parts.next(), parts.next()) {
-                        self.show(Some((ci, ri)));
+                "tree" => {
+                    let mut parts = value.split('/');
+                    match (parts.next().and_then(|c| c.parse::<usize>().ok()), parts.next()) {
+                        (Some(ci), Some("settings")) if ci < self.collections.len() => self.open(Open::Settings(ci)),
+                        (Some(ci), Some(ri)) => {
+                            if let Some(ri) = ri.parse::<usize>().ok().filter(|ri| self.collections.get(ci).is_some_and(|(_, c)| *ri < c.requests.len())) {
+                                self.open(Open::Request(ci, ri));
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                "name" => {
+                "open" => {
+                    if let Some(i) = value.parse::<usize>().ok().filter(|i| *i < self.tabs.len()) {
+                        self.open(self.tabs[i].0);
+                    }
+                }
+                "open-close" => {
+                    if let Ok(i) = value.parse::<usize>() {
+                        self.close(i);
+                    }
+                }
+                "name" | "rename" => {
                     let name = text("name");
                     if !name.trim().is_empty() {
                         self.edit(|r| r.name = name.trim().to_owned());
                     }
+                    self.renaming &= id == "name";
                 }
                 "method" => self.edit(|r| r.method = value.to_owned()),
                 "url" => self.edit(|r| r.url = text("url").trim().to_owned()),
@@ -389,25 +586,45 @@ mod glue {
                 "headers" => self.edit(|r| r.headers = rows()),
                 "auth" => self.edit(|r| r.auth = Auth::from_label(value)),
                 "auth-edit" => self.edit(|r| r.auth = auth_from(&r.auth)),
-                "body-mode" => self.edit(|r| r.body_mode = BodyMode::from_label(value)),
+                "body-mode" => self.edit(|r| r.body_mode = BODY_CHOICES.iter().find(|(_, l)| *l == value).map_or(BodyMode::None, |(m, _)| *m)),
                 "body" => self.edit(|r| r.body = text("body")),
                 "form" => self.edit(|r| r.form = rows()),
-                "tab" => self.tab = ["params", "auth", "headers", "body"].into_iter().find(|t| *t == value).unwrap_or("params"),
+                "query" => self.edit(|r| r.query = text("query")),
+                "variables" => self.edit(|r| r.variables = text("variables")),
+                "tab" => self.tab = ["params", "body", "headers", "auth", "query", "variables"].into_iter().find(|t| *t == value).unwrap_or("params"),
                 "answer" => self.answer_tab = if value == "headers" { "headers" } else { "body" },
-                "delete" => self.delete_request(),
-                "settings" => self.settings = true,
-                "back" => self.settings = false,
+                "tree-menu" => {
+                    let item = form["item"].as_str().unwrap_or_default();
+                    let mut parts = item.split('/').map(|p| p.parse::<usize>().ok());
+                    let (Some(Some(ci)), Some(Some(ri))) = (parts.next(), parts.next()) else { return };
+                    if self.collections.get(ci).is_none_or(|(_, c)| ri >= c.requests.len()) {
+                        return;
+                    }
+                    match form["action"].as_str().unwrap_or_default() {
+                        "Delete" => self.dropping_request = Some((ci, ri)),
+                        "Rename" => {
+                            self.open(Open::Request(ci, ri));
+                            self.renaming = true;
+                        }
+                        _ => {}
+                    }
+                }
+                "drop-request" => {
+                    if let (Some((ci, ri)), "yes") = (self.dropping_request.take(), value) {
+                        self.delete_request(ci, ri);
+                    }
+                }
                 "collection" => {
                     let name = text("name");
                     if !name.trim().is_empty() {
                         self.edit_collection(|c| c.name = name.trim().to_owned());
                     }
                 }
-                "variables" => self.edit_collection(|c| c.variables = rows()),
+                "collection-variables" => self.edit_collection(|c| c.variables = rows()),
                 "collection-auth" => self.edit_collection(|c| c.auth = Auth::from_label(value)),
                 "collection-auth-edit" => self.edit_collection(|c| c.auth = auth_from(&c.auth)),
                 "export" => self.notice = Some((format!("Exported to {value}."), false)),
-                "drop-ask" => self.dropping = self.open.map(|(ci, _)| ci),
+                "drop-ask" => self.dropping = self.collection_index(),
                 "drop" => {
                     if let (Some(ci), "yes") = (self.dropping.take(), value) {
                         self.drop_collection(ci);
