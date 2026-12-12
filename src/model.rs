@@ -89,27 +89,24 @@ pub enum BodyMode {
     Json,
     Text,
     Form,
+    Javascript,
+    Html,
+    Xml,
 }
 
-pub const BODIES: [&str; 4] = ["None", "JSON", "Text", "Form URL Encoded"];
+/// The languages of a raw body, as Postman lists them: label, Postman's name and Content-Type.
+pub const RAW: [(BodyMode, &str, &str, &str); 5] = [
+    (BodyMode::Text, "Text", "text", "text/plain"),
+    (BodyMode::Javascript, "JavaScript", "javascript", "application/javascript"),
+    (BodyMode::Json, "JSON", "json", "application/json"),
+    (BodyMode::Html, "HTML", "html", "text/html"),
+    (BodyMode::Xml, "XML", "xml", "application/xml"),
+];
 
 impl BodyMode {
-    pub fn label(&self) -> &'static str {
-        BODIES[match self {
-            BodyMode::None => 0,
-            BodyMode::Json => 1,
-            BodyMode::Text => 2,
-            BodyMode::Form => 3,
-        }]
-    }
-
-    pub fn from_label(label: &str) -> BodyMode {
-        match label {
-            "JSON" => BodyMode::Json,
-            "Text" => BodyMode::Text,
-            "Form URL Encoded" => BodyMode::Form,
-            _ => BodyMode::None,
-        }
+    /// Its row in `RAW`, for a raw body.
+    pub fn raw(self) -> Option<&'static (BodyMode, &'static str, &'static str, &'static str)> {
+        RAW.iter().find(|r| r.0 == self)
     }
 }
 
@@ -230,8 +227,7 @@ impl Request {
         let graphql = self.kind == Kind::Graphql;
         let (body, kind) = if graphql { (format!("{}\n{}", self.query, self.variables), Some("application/json")) } else { match self.body_mode {
             BodyMode::None => (String::new(), None),
-            BodyMode::Json => (self.body.clone(), Some("application/json")),
-            BodyMode::Text => (self.body.clone(), Some("text/plain")),
+            m @ (BodyMode::Json | BodyMode::Text | BodyMode::Javascript | BodyMode::Html | BodyMode::Xml) => (self.body.clone(), m.raw().map(|r| r.3)),
             BodyMode::Form => (self.form.iter().filter(|p| p.on).map(|p| format!("{}={}", encode(&p.key), encode(&p.value))).collect::<Vec<_>>().join("&"), Some("application/x-www-form-urlencoded")),
         } };
         if let Some(kind) = kind.filter(|_| !has(&headers, "content-type")) {
@@ -358,9 +354,35 @@ pub fn reason(status: u16) -> &'static str {
     }
 }
 
+/// `label` lowercased, with each run of digits as a number, for sorting.
+/// The JSON laid out with two-space indents, or None when it is not JSON.
+pub fn beautify(body: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| serde_json::to_string_pretty(&v).ok())
+}
+
+pub fn natural(label: &str) -> Vec<(u64, String)> {
+    let mut parts = Vec::new();
+    let mut rest = label.to_lowercase();
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        let (head, tail) = if digits > 0 { rest.split_at(digits) } else { rest.split_at(rest.find(|c: char| c.is_ascii_digit()).unwrap_or(rest.len())) };
+        parts.push(if digits > 0 { (head.parse().unwrap_or(u64::MAX), String::new()) } else { (0, head.to_owned()) });
+        rest = tail.to_owned();
+    }
+    parts
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_sort_with_numbers_in_order() {
+        let mut names = ["Request 10", "request 2", "Health check", "Request 1"];
+        names.sort_by_key(|n| natural(n));
+        assert_eq!(names, ["Health check", "Request 1", "request 2", "Request 10"]);
+    }
 
     #[test]
     fn a_saved_request_without_a_kind_is_http() {
@@ -425,6 +447,12 @@ mod tests {
         let vars = vec![("host".to_owned(), "api.example.com".to_owned())];
         assert_eq!(fill("https://{{host}}/{{ id }}", &vars), "https://api.example.com/{{ id }}");
         assert_eq!(fill("{{open", &vars), "{{open");
+    }
+
+    #[test]
+    fn json_is_laid_out_in_its_order() {
+        assert_eq!(beautify(r#"{"b":1,"a":[2]}"#).unwrap(), "{\n  \"b\": 1,\n  \"a\": [\n    2\n  ]\n}");
+        assert_eq!(beautify("{name}"), None);
     }
 
     #[test]

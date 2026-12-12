@@ -12,7 +12,7 @@ mod glue {
 
     use portix_extension::guest::portix::extension::{files, http, storage};
     use portix_extension::guest::{Guest, export_extension};
-    use portix_extension::ui::{Field, Node, Pair, Row, Status, Tab, TextStyle, TreeItem};
+    use portix_extension::ui::{Direction, Field, Hover, Node, Pair, Pick, Place, Row, Status, Style, Tab, TextSize, TextStyle, Token, TreeItem};
 
     use crate::model::{self, Auth, BodyMode, Collection, Kind, Kv, Request};
     use crate::postman;
@@ -22,7 +22,8 @@ mod glue {
     /// The most of an answer's body shown; the rest is cut.
     const SHOWN: usize = 1 << 20;
     /// The body kinds as their radios say them, in Postman's words.
-    const BODY_CHOICES: [(BodyMode, &str); 4] = [(BodyMode::None, "none"), (BodyMode::Form, "x-www-form-urlencoded"), (BodyMode::Json, "JSON"), (BodyMode::Text, "text")];
+    /// The body radios, as Postman shows them; raw has a language beside it.
+    const BODY_CHOICES: [&str; 3] = ["none", "x-www-form-urlencoded", "raw"];
 
     struct Answer {
         status: u16,
@@ -54,8 +55,107 @@ mod glue {
         dropping: Option<usize>,
         /// The request asked about before it is deleted.
         dropping_request: Option<(usize, usize)>,
-        /// The open request's name is being edited, picked from its menu.
-        renaming: bool,
+        /// The tree item (request or collection) whose name is being edited in its line, picked from its menu; it is not opened for that.
+        renaming: Option<String>,
+        /// The + menu's choices are showing.
+        adding: bool,
+        /// The raw body's languages are showing.
+        picking_lang: bool,
+        /// The collection page's tab: overview, auth or variables.
+        collection_tab: &'static str,
+        /// A copied request, collection or folder.
+        clip: Option<Clip>,
+    }
+
+    /// A small square button holding one icon, with a tooltip.
+    fn icon_button(click: &str, icon: &str, tip: &str, pick: Option<Pick>) -> Node {
+        Node::Box {
+            style: Style { padding_x: 5., padding_y: 5., radius: 5., hover: Some(Hover { background: Some(Token::SurfaceCard), text_color: None }), ..Style::default() },
+            children: vec![Node::Icon { name: icon.into(), color: Some(Token::Muted), size: Some(16.) }],
+            click: Some(click.into()),
+            value: String::new(),
+            copy: None,
+            tip: Some(tip.into()),
+            keys: vec![],
+            pick,
+        }
+    }
+
+    /// The raw body's language as a link with a caret, as Postman shows it beside the radios.
+    fn lang_picker(lang: &str) -> Node {
+        Node::Box {
+            style: Style { direction: Direction::Row, align: Some(Place::Center), gap: 2., padding_x: 6., padding_y: 4., radius: 5., text_color: Some(Token::Accent), text_size: Some(TextSize::Sm), bold: true, hover: Some(Hover { background: Some(Token::SurfaceCard), text_color: None }), ..Style::default() },
+            children: vec![Node::Label { text: lang.into(), style: Style::default(), marks: vec![] }, Node::Icon { name: "arrow_drop_down".into(), color: Some(Token::Accent), size: Some(16.) }],
+            click: Some("lang-menu".into()),
+            value: String::new(),
+            copy: None,
+            tip: Some("Language of the body".into()),
+            keys: vec![],
+            pick: None,
+        }
+    }
+
+    /// The languages to pick from, the current one ticked.
+    fn lang_menu(lang: &str) -> Node {
+        let item = |l: &str| {
+            let on = l == lang;
+            Node::Box {
+                style: Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Between), height: Some(28.), padding_x: 10., radius: 4., text_size: Some(TextSize::Sm), text_color: Some(if on { Token::Text } else { Token::Muted }), bold: on, background: on.then_some(Token::Selected), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() },
+                children: std::iter::once(Node::Label { text: l.into(), style: Style::default(), marks: vec![] })
+                    .chain(on.then(|| Node::Icon { name: "check".into(), color: Some(Token::Accent), size: Some(14.) }))
+                    .collect(),
+                click: Some("body-lang".into()),
+                value: l.into(),
+                copy: None,
+                tip: None,
+                keys: vec![],
+                pick: None,
+            }
+        };
+        Node::Box {
+            style: Style { gap: 2., padding_x: 4., padding_y: 4., width: Some(150.), absolute: true, top: Some(32.), left: Some(0.), float: true, background: Some(Token::SurfaceCard), border: Some(Token::Border), radius: 6., ..Style::default() },
+            children: model::RAW.iter().map(|r| item(r.1)).collect(),
+            click: None,
+            value: String::new(),
+            copy: None,
+            tip: None,
+            keys: vec![],
+            pick: None,
+        }
+    }
+
+    /// The sidebar's heading: "Collections", a + for a new request and an import button; the + shows its choices below.
+    fn side_head(adding: bool) -> Node {
+        let row = Style { direction: Direction::Row, align: Some(Place::Center), ..Style::default() };
+        let head = Node::Box {
+            style: Style { justify: Some(Place::Between), padding_x: 4., ..row.clone() },
+            children: vec![
+                Node::Label { text: "Collections".into(), style: Style { text_size: Some(TextSize::Sm), bold: true, text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] },
+                Node::Box {
+                    style: Style { gap: 2., ..row.clone() },
+                    children: vec![icon_button("new-menu", "add", "New request", None), icon_button("import", "download", "Import a Postman collection", Some(Pick::Text))],
+                    click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None,
+                },
+            ],
+            click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None,
+        };
+        if !adding {
+            return head;
+        }
+        let item = |id: &str, tag: &str, tone: Token, label: &str| Node::Box {
+            style: Style { gap: 10., padding_x: 8., padding_y: 6., radius: 4., hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..row.clone() },
+            children: vec![
+                Node::Label { text: tag.into(), style: Style { width: Some(36.), text_size: Some(TextSize::Xs), bold: true, mono: true, text_color: Some(tone), ..Style::default() }, marks: vec![] },
+                Node::Label { text: label.into(), style: Style { text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] },
+            ],
+            click: Some(id.into()), value: String::new(), copy: None, tip: None, keys: vec![], pick: None,
+        };
+        let menu = Node::Box {
+            style: Style { padding_x: 4., padding_y: 4., background: Some(Token::SurfaceCard), border: Some(Token::Border), radius: 6., ..Style::default() },
+            children: vec![item("new-http", "HTTP", Token::Accent, "HTTP request"), item("new-graphql", "GQL", Token::Amber, "GraphQL request")],
+            click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None,
+        };
+        Node::Box { style: Style { gap: 6., ..Style::default() }, children: vec![head, menu], click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None }
     }
 
     thread_local! {
@@ -69,7 +169,11 @@ mod glue {
             notice: None,
             dropping: None,
             dropping_request: None,
-            renaming: false,
+            renaming: None,
+            adding: false,
+            picking_lang: false,
+            collection_tab: "overview",
+            clip: None,
         });
     }
 
@@ -112,7 +216,7 @@ mod glue {
     }
 
     /// Puts a leaf under the folder path `folder` in `items`, making folders on the way.
-    fn place(items: &mut Vec<TreeItem>, ci: usize, folder: &[String], depth: usize, leaf: TreeItem) {
+    fn place(items: &mut Vec<TreeItem>, ci: usize, folder: &[String], depth: usize, leaf: TreeItem, menu: &[String]) {
         let Some(name) = folder.get(depth) else {
             items.push(leaf);
             return;
@@ -121,11 +225,47 @@ mod glue {
         let at = match items.iter().position(|i| i.id == id) {
             Some(at) => at,
             None => {
-                items.push(TreeItem { id, label: name.clone(), open: true, ..Default::default() });
+                items.push(TreeItem { id, label: name.clone(), open: true, menu: menu.to_vec(), drag: true, ..Default::default() });
                 items.len() - 1
             }
         };
-        place(&mut items[at].children, ci, folder, depth + 1, leaf);
+        place(&mut items[at].children, ci, folder, depth + 1, leaf, menu);
+    }
+
+    /// `name`, or with " copy" added until no folder inside `at` of `c` has it.
+    fn free_name(c: &Collection, at: &[String], mut name: String) -> String {
+        while c.requests.iter().any(|r| r.folder.len() > at.len() && r.folder.starts_with(at) && r.folder[at.len()] == name) {
+            name += " copy";
+        }
+        name
+    }
+
+    /// Folders before requests at every level, each by name, with numbers in order ("Request 2" before "Request 10").
+    fn sort(items: &mut [TreeItem]) {
+        items.sort_by_cached_key(|i| (!i.id.contains("/f/"), model::natural(&i.label)));
+        for i in items {
+            sort(&mut i.children);
+        }
+    }
+
+    /// The requests in folder `path` of `c`, with their folders made relative to it.
+    fn inside(c: &Collection, path: &[String]) -> Vec<Request> {
+        c.requests.iter().filter(|r| r.folder.starts_with(path)).map(|r| Request { folder: r.folder[path.len()..].to_vec(), ..r.clone() }).collect()
+    }
+
+    /// What Copy keeps for Paste.
+    #[derive(Clone)]
+    enum Clip {
+        Request(Request),
+        /// A collection or folder: its name and its requests, with the folders inside it.
+        Folder(String, Vec<Request>),
+    }
+
+    /// What a line in the tree stands for.
+    enum Item {
+        Collection(usize),
+        Folder(usize, Vec<String>),
+        Request(usize, usize),
     }
 
     impl State {
@@ -187,7 +327,7 @@ mod glue {
                 }
             };
             self.active = Some(i);
-            self.renaming = false;
+            self.renaming = None;
             if let Some((_, r)) = self.request(open) {
                 let tabs = request_tabs(r.kind);
                 if !tabs.contains(&self.tab) {
@@ -249,12 +389,89 @@ mod glue {
                 None if !self.collections.is_empty() => 0,
                 None => self.add(Collection { name: "My requests".into(), auth: Auth::None, ..Default::default() }),
             };
+            self.new_request_in(kind, ci, Vec::new());
+        }
+
+        /// A new request in collection `ci`, inside `folder`, opened in a tab.
+        fn new_request_in(&mut self, kind: Kind, ci: usize, folder: Vec<String>) {
             let c = &mut self.collections[ci].1;
             let name = format!("Request {}", c.requests.len() + 1);
-            c.requests.push(if kind == Kind::Graphql { Request::new_graphql(&name) } else { Request::new(&name) });
+            let mut r = if kind == Kind::Graphql { Request::new_graphql(&name) } else { Request::new(&name) };
+            r.folder = folder;
+            c.requests.push(r);
             let ri = c.requests.len() - 1;
             self.save(ci);
             self.open(Open::Request(ci, ri));
+        }
+
+        /// `requests` in a new folder `name` inside folder `at` of collection `ci`; a name already there gets " copy" added.
+        fn paste(&mut self, ci: usize, at: Vec<String>, name: String, requests: Vec<Request>) {
+            let c = &mut self.collections[ci].1;
+            let name = free_name(c, &at, name);
+            for mut r in requests {
+                r.folder = at.iter().cloned().chain([name.clone()]).chain(r.folder).collect();
+                c.requests.push(r);
+            }
+            self.save(ci);
+        }
+
+        /// A request or folder dragged onto `to`: into that collection or folder, or beside that request.
+        fn move_item(&mut self, item: &str, to: &str) {
+            let (tci, at) = match self.item(to) {
+                Some(Item::Collection(ci)) => (ci, Vec::new()),
+                Some(Item::Folder(ci, path)) => (ci, path),
+                Some(Item::Request(ci, ri)) => (ci, self.collections[ci].1.requests[ri].folder.clone()),
+                None => return,
+            };
+            match self.item(item) {
+                Some(Item::Request(ci, ri)) if ci == tci => {
+                    self.collections[ci].1.requests[ri].folder = at;
+                    self.save(ci);
+                }
+                Some(Item::Request(ci, ri)) => {
+                    let mut r = self.collections[ci].1.requests[ri].clone();
+                    self.delete_request(ci, ri);
+                    r.folder = at;
+                    self.collections[tci].1.requests.push(r);
+                    self.save(tci);
+                }
+                // Not into itself, and not where it already is.
+                Some(Item::Folder(ci, path)) if ci == tci && (at.starts_with(&path) || at == path[..path.len() - 1]) => return,
+                // In the same collection only the paths change, so open tabs stay.
+                Some(Item::Folder(ci, path)) if ci == tci => {
+                    let c = &mut self.collections[ci].1;
+                    let name = free_name(c, &at, path[path.len() - 1].clone());
+                    for r in c.requests.iter_mut().filter(|r| r.folder.starts_with(&path)) {
+                        r.folder = at.iter().cloned().chain([name.clone()]).chain(r.folder[path.len()..].iter().cloned()).collect();
+                    }
+                    self.save(ci);
+                }
+                Some(Item::Folder(ci, path)) => {
+                    let requests = inside(&self.collections[ci].1, &path);
+                    let gone: Vec<usize> = (0..self.collections[ci].1.requests.len()).filter(|ri| self.collections[ci].1.requests[*ri].folder.starts_with(&path)).collect();
+                    for ri in gone.into_iter().rev() {
+                        self.delete_request(ci, ri);
+                    }
+                    self.paste(tci, at, path[path.len() - 1].clone(), requests);
+                }
+                _ => return,
+            }
+            self.notice = None;
+        }
+
+        /// What a tree item's id names, if it still exists: `c<ci>`, `<ci>/<ri>` or `<ci>/f/<folder path>`.
+        fn item(&self, id: &str) -> Option<Item> {
+            let ci_ok = |ci: usize| ci < self.collections.len();
+            if let Some(ci) = id.strip_prefix('c').and_then(|c| c.parse().ok()).filter(|ci| ci_ok(*ci)) {
+                return Some(Item::Collection(ci));
+            }
+            let mut parts = id.splitn(3, '/');
+            let ci = parts.next()?.parse().ok().filter(|ci| ci_ok(*ci))?;
+            match (parts.next()?, parts.next()) {
+                ("f", Some(path)) => Some(Item::Folder(ci, path.split('/').map(str::to_owned).collect())),
+                (ri, None) => ri.parse().ok().filter(|ri| *ri < self.collections[ci].1.requests.len()).map(|ri| Item::Request(ci, ri)),
+                _ => None,
+            }
         }
 
         fn import(&mut self, text: &str) {
@@ -328,13 +545,7 @@ mod glue {
         }
 
         fn view(&self) -> Node {
-            let mut side = vec![
-                Node::row(vec![
-                    Node::Button { id: "new-http".into(), label: "New HTTP".into(), primary: false },
-                    Node::Button { id: "new-graphql".into(), label: "New GraphQL".into(), primary: false },
-                ]),
-                Node::File { id: "import".into(), label: "Import Postman…".into(), read: true },
-            ];
+            let mut side = vec![side_head(self.adding)];
             if self.collections.is_empty() {
                 side.push(Node::text("No collections yet.", TextStyle::Muted));
             } else {
@@ -343,17 +554,22 @@ mod glue {
                     .iter()
                     .enumerate()
                     .map(|(ci, (_, c))| {
-                        let mut children = vec![TreeItem { id: format!("{ci}/settings"), label: "Settings".into(), ..Default::default() }];
+                        let mut children = Vec::new();
+                        let paste = self.clip.iter().map(|_| "Paste".to_owned());
+                        let folder_menu: Vec<String> = ["Add request", "Duplicate", "Copy"].map(String::from).into_iter().chain(paste.clone()).collect();
                         for (ri, r) in c.requests.iter().enumerate() {
                             let (tag, tone) = tag(r);
-                            place(&mut children, ci, &r.folder, 0, TreeItem { id: format!("{ci}/{ri}"), label: r.name.clone(), tag: tag.into(), tone, menu: vec!["Rename".into(), "Delete".into()], ..Default::default() });
+                            place(&mut children, ci, &r.folder, 0, TreeItem { id: format!("{ci}/{ri}"), label: r.name.clone(), tag: tag.into(), tone, menu: ["Duplicate", "Copy", "Rename", "Delete"].map(String::from).to_vec(), drag: true, editing: self.renaming.as_deref() == Some(format!("{ci}/{ri}").as_str()), ..Default::default() }, &folder_menu);
                         }
-                        TreeItem { id: format!("c{ci}"), label: c.name.clone(), children, open: true, ..Default::default() }
+                        sort(&mut children);
+                        let id = format!("c{ci}");
+                        let editing = self.renaming.as_deref() == Some(id.as_str());
+                        TreeItem { id, label: c.name.clone(), children, open: true, opens: true, editing, menu: ["Add request", "Duplicate", "Copy"].map(String::from).into_iter().chain(paste).chain(["Rename", "Delete"].map(String::from)).collect(), ..Default::default() }
                     })
                     .collect();
                 let selected = self.current().map(|o| match o {
                     Open::Request(ci, ri) => format!("{ci}/{ri}"),
-                    Open::Settings(ci) => format!("{ci}/settings"),
+                    Open::Settings(ci) => format!("c{ci}"),
                 });
                 side.push(Node::Tree { id: "tree".into(), items, selected });
             }
@@ -370,7 +586,7 @@ mod glue {
                         id: i.to_string(),
                         label: match (o, self.request(*o)) {
                             (_, Some((_, r))) => format!("{}  {}", tag(r).0, r.name),
-                            (Open::Settings(ci), _) => format!("{} settings", self.collections.get(*ci).map_or("", |(_, c)| c.name.as_str())),
+                            (Open::Settings(ci), _) => self.collections.get(*ci).map_or(String::new(), |(_, c)| c.name.clone()),
                             _ => String::new(),
                         },
                     })
@@ -430,15 +646,6 @@ mod glue {
                     change: Some("url".into()),
                 },
             ]));
-            if self.renaming {
-                main.push(Node::row(vec![Node::Form {
-                    id: "rename".into(),
-                    fields: vec![Field { placeholder: "Request name".into(), ..field("name", "", &r.name) }],
-                    submit: "Done".into(),
-                    inline: true,
-                    change: Some("name".into()),
-                }]));
-            }
             let count = |label: &str, n: usize| if n == 0 { label.to_owned() } else { format!("{label} ({n})") };
             let params = r.params();
             let tab = if request_tabs(r.kind).contains(&self.tab) { self.tab } else { request_tabs(r.kind)[0] };
@@ -467,9 +674,40 @@ mod glue {
                 "headers" => left.push(pairs("headers", &r.headers, "Key")),
                 "body" => {
                     // As Postman picks it: a radio per kind, side by side.
-                    let options = BODY_CHOICES.map(|(_, l)| l.to_owned()).to_vec();
-                    let selected = BODY_CHOICES.iter().find(|(m, _)| *m == r.body_mode).map(|(_, l)| (*l).to_owned());
-                    left.push(Node::Choice { id: "body-mode".into(), options, selected });
+                    let options = BODY_CHOICES.map(String::from).to_vec();
+                    let raw = r.body_mode.raw();
+                    let selected = match r.body_mode {
+                        BodyMode::None => "none",
+                        BodyMode::Form => "x-www-form-urlencoded",
+                        _ => "raw",
+                    };
+                    let mut line = vec![Node::Choice { id: "body-mode".into(), options, selected: Some(selected.into()) }];
+                    if let Some(raw) = raw {
+                        // The menu hangs below the language, over the body.
+                        let mut children = vec![lang_picker(raw.1)];
+                        children.extend(self.picking_lang.then(|| lang_menu(raw.1)));
+                        line.push(Node::Box { style: Style::default(), children, click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None });
+                    }
+                    let beautify = (r.body_mode == BodyMode::Json).then(|| Node::Box {
+                        style: Style { padding_x: 10., padding_y: 4., radius: 5., border: Some(Token::Border), text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), hover: Some(Hover { background: Some(Token::SurfaceCard), text_color: Some(Token::Text) }), ..Style::default() },
+                        children: vec![Node::Label { text: "Beautify".into(), style: Style::default(), marks: vec![] }],
+                        click: Some("beautify".into()),
+                        value: String::new(),
+                        copy: None,
+                        tip: Some("Lay the JSON out with indents".into()),
+                        keys: vec![],
+                        pick: None,
+                    });
+                    left.push(Node::Box {
+                        style: Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Between), full_width: true, wrap: true, ..Style::default() },
+                        children: std::iter::once(Node::Box { style: Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., ..Style::default() }, children: line, click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None }).chain(beautify).collect(),
+                        click: None,
+                        value: String::new(),
+                        copy: None,
+                        tip: None,
+                        keys: vec![],
+                        pick: None,
+                    });
                     match r.body_mode {
                         BodyMode::None => left.push(Node::text("This request has no body.", TextStyle::Muted)),
                         BodyMode::Form => left.push(pairs("form", &r.form, "Key")),
@@ -517,17 +755,27 @@ mod glue {
         }
 
         fn settings_page(&self, main: &mut Vec<Node>, c: &Collection) {
-            main.push(live("collection", vec![field("name", "Collection name", &c.name)]));
-            main.push(Node::text("Variables, used as {{key}}", TextStyle::Title));
-            main.push(pairs("collection-variables", &c.variables, "Variable"));
-            main.push(Node::text("Auth, for requests that inherit it", TextStyle::Title));
-            let auths = model::AUTHS[1..].iter().map(|a| a.to_string()).collect();
-            main.push(Node::row(vec![Node::Select { id: "collection-auth".into(), label: "Type".into(), options: auths, selected: Some(c.auth.label().into()) }]));
-            auth_fields(main, "collection-auth-edit", &c.auth);
-            main.push(Node::row(vec![
-                Node::Save { id: "export".into(), label: "Export to Postman…".into(), name: postman::file_name(c), content: postman::export(c) },
-                Node::Button { id: "drop-ask".into(), label: "Delete collection".into(), primary: false },
-            ]));
+            let tab = |id: &str, label: &str| Tab { id: id.into(), label: label.into() };
+            let tabs = vec![tab("overview", "Overview"), tab("auth", "Authorization"), tab("variables", "Variables")];
+            main.push(Node::Tabs { id: "collection-tab".into(), tabs, selected: Some(self.collection_tab.into()), closable: false, add: None });
+            match self.collection_tab {
+                "auth" => {
+                    main.push(Node::text("Requests whose auth is Inherit use this.", TextStyle::Muted));
+                    let auths = model::AUTHS[1..].iter().map(|a| a.to_string()).collect();
+                    main.push(Node::row(vec![Node::Select { id: "collection-auth".into(), label: "Type".into(), options: auths, selected: Some(c.auth.label().into()) }]));
+                    auth_fields(main, "collection-auth-edit", &c.auth);
+                }
+                "variables" => main.push(pairs("collection-variables", &c.variables, "Variable")),
+                _ => {
+                    main.push(live("collection", vec![field("name", "Name", &c.name)]));
+                    let n = c.requests.len();
+                    main.push(Node::text(format!("{n} request{}", if n == 1 { "" } else { "s" }), TextStyle::Muted));
+                    main.push(Node::row(vec![
+                        Node::Save { id: "export".into(), label: "Export to Postman…".into(), name: postman::file_name(c), content: postman::export(c) },
+                        Node::Button { id: "drop-ask".into(), label: "Delete collection".into(), primary: false },
+                    ]));
+                }
+            }
         }
 
         fn event(&mut self, id: &str, value: &str) {
@@ -543,22 +791,19 @@ mod glue {
                 Auth::ApiKey { .. } => Auth::ApiKey { key: text("key"), value: text("value") },
                 a => a.clone(),
             };
+            self.adding = id == "new-menu" && !self.adding;
+            self.picking_lang = id == "lang-menu" && !self.picking_lang;
             match id {
+                "new-menu" | "lang-menu" => {}
+                "collection-tab" => self.collection_tab = ["overview", "auth", "variables"].into_iter().find(|t| *t == value).unwrap_or("overview"),
                 "new-http" | "open-add" => self.new_request(Kind::Http),
                 "new-graphql" => self.new_request(Kind::Graphql),
                 "import" => self.import(value),
-                "tree" => {
-                    let mut parts = value.split('/');
-                    match (parts.next().and_then(|c| c.parse::<usize>().ok()), parts.next()) {
-                        (Some(ci), Some("settings")) if ci < self.collections.len() => self.open(Open::Settings(ci)),
-                        (Some(ci), Some(ri)) => {
-                            if let Some(ri) = ri.parse::<usize>().ok().filter(|ri| self.collections.get(ci).is_some_and(|(_, c)| *ri < c.requests.len())) {
-                                self.open(Open::Request(ci, ri));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                "tree" => match self.item(value) {
+                    Some(Item::Collection(ci)) => self.open(Open::Settings(ci)),
+                    Some(Item::Request(ci, ri)) => self.open(Open::Request(ci, ri)),
+                    _ => {}
+                },
                 "open" => {
                     if let Some(i) = value.parse::<usize>().ok().filter(|i| *i < self.tabs.len()) {
                         self.open(self.tabs[i].0);
@@ -569,12 +814,20 @@ mod glue {
                         self.close(i);
                     }
                 }
-                "name" | "rename" => {
-                    let name = text("name");
-                    if !name.trim().is_empty() {
-                        self.edit(|r| r.name = name.trim().to_owned());
+                "tree-rename" => {
+                    let name = text("name").trim().to_owned();
+                    let item = self.renaming.take().and_then(|i| self.item(&i));
+                    if name.is_empty() {
+                        return;
                     }
-                    self.renaming &= id == "name";
+                    match item {
+                        Some(Item::Request(ci, ri)) => self.collections[ci].1.requests[ri].name = name,
+                        Some(Item::Collection(ci)) => self.collections[ci].1.name = name,
+                        _ => return,
+                    }
+                    if let Some(Item::Request(ci, _) | Item::Collection(ci)) = item {
+                        self.save(ci);
+                    }
                 }
                 "method" => self.edit(|r| r.method = value.to_owned()),
                 "url" => self.edit(|r| r.url = text("url").trim().to_owned()),
@@ -586,7 +839,22 @@ mod glue {
                 "headers" => self.edit(|r| r.headers = rows()),
                 "auth" => self.edit(|r| r.auth = Auth::from_label(value)),
                 "auth-edit" => self.edit(|r| r.auth = auth_from(&r.auth)),
-                "body-mode" => self.edit(|r| r.body_mode = BODY_CHOICES.iter().find(|(_, l)| *l == value).map_or(BodyMode::None, |(m, _)| *m)),
+                "body-mode" => self.edit(|r| {
+                    r.body_mode = match value {
+                        "x-www-form-urlencoded" => BodyMode::Form,
+                        "raw" if r.body_mode.raw().is_some() => r.body_mode,
+                        "raw" => BodyMode::Json,
+                        _ => BodyMode::None,
+                    }
+                }),
+                "beautify" => {
+                    let pretty = self.current().and_then(|o| self.request(o)).and_then(|(_, r)| model::beautify(&r.body));
+                    match pretty {
+                        Some(body) => self.edit(|r| r.body = body),
+                        None => self.notice = Some(("The body is not valid JSON.".into(), true)),
+                    }
+                }
+                "body-lang" => self.edit(|r| r.body_mode = model::RAW.iter().find(|m| m.1 == value).map_or(BodyMode::Json, |m| m.0)),
                 "body" => self.edit(|r| r.body = text("body")),
                 "form" => self.edit(|r| r.form = rows()),
                 "query" => self.edit(|r| r.query = text("query")),
@@ -594,21 +862,59 @@ mod glue {
                 "tab" => self.tab = ["params", "body", "headers", "auth", "query", "variables"].into_iter().find(|t| *t == value).unwrap_or("params"),
                 "answer" => self.answer_tab = if value == "headers" { "headers" } else { "body" },
                 "tree-menu" => {
-                    let item = form["item"].as_str().unwrap_or_default();
-                    let mut parts = item.split('/').map(|p| p.parse::<usize>().ok());
-                    let (Some(Some(ci)), Some(Some(ri))) = (parts.next(), parts.next()) else { return };
-                    if self.collections.get(ci).is_none_or(|(_, c)| ri >= c.requests.len()) {
-                        return;
-                    }
-                    match form["action"].as_str().unwrap_or_default() {
-                        "Delete" => self.dropping_request = Some((ci, ri)),
-                        "Rename" => {
-                            self.open(Open::Request(ci, ri));
-                            self.renaming = true;
+                    let id = form["item"].as_str().unwrap_or_default();
+                    match (self.item(id), form["action"].as_str().unwrap_or_default()) {
+                        (Some(_), "Rename") => self.renaming = Some(id.to_owned()),
+                        (Some(Item::Request(ci, ri)), "Delete") => self.dropping_request = Some((ci, ri)),
+                        (Some(Item::Collection(ci)), "Delete") => self.dropping = Some(ci),
+                        (Some(Item::Collection(ci)), "Add request") => self.new_request_in(Kind::Http, ci, Vec::new()),
+                        (Some(Item::Folder(ci, folder)), "Add request") => self.new_request_in(Kind::Http, ci, folder),
+                        (Some(Item::Collection(ci)), "Duplicate") => {
+                            let mut c = self.collections[ci].1.clone();
+                            c.name += " copy";
+                            let at = self.add(c);
+                            self.open(Open::Settings(at));
+                        }
+                        (Some(Item::Folder(ci, path)), "Duplicate") => {
+                            let (requests, name) = (inside(&self.collections[ci].1, &path), format!("{} copy", path[path.len() - 1]));
+                            self.paste(ci, path[..path.len() - 1].to_vec(), name, requests);
+                        }
+                        (Some(Item::Request(ci, ri)), "Duplicate") => {
+                            let c = &mut self.collections[ci].1;
+                            let mut r = c.requests[ri].clone();
+                            r.name += " copy";
+                            c.requests.insert(ri + 1, r);
+                            // The tabs after it point one further on now.
+                            self.forget(|_| false, |o| match o {
+                                Open::Request(c, r) if c == ci && r > ri => Open::Request(c, r + 1),
+                                o => o,
+                            });
+                            self.save(ci);
+                            self.open(Open::Request(ci, ri + 1));
+                        }
+                        (Some(Item::Request(ci, ri)), "Copy") => self.clip = Some(Clip::Request(self.collections[ci].1.requests[ri].clone())),
+                        (Some(Item::Collection(ci)), "Copy") => self.clip = Some(Clip::Folder(self.collections[ci].1.name.clone(), self.collections[ci].1.requests.clone())),
+                        (Some(Item::Folder(ci, path)), "Copy") => self.clip = Some(Clip::Folder(path[path.len() - 1].clone(), inside(&self.collections[ci].1, &path))),
+                        (Some(Item::Collection(ci) | Item::Folder(ci, _)), "Paste") => {
+                            let at = match self.item(id) {
+                                Some(Item::Folder(_, path)) => path,
+                                _ => Vec::new(),
+                            };
+                            match self.clip.clone() {
+                                Some(Clip::Folder(name, requests)) => self.paste(ci, at, name, requests),
+                                Some(Clip::Request(mut r)) => {
+                                    r.folder = at;
+                                    self.collections[ci].1.requests.push(r);
+                                    self.save(ci);
+                                    self.open(Open::Request(ci, self.collections[ci].1.requests.len() - 1));
+                                }
+                                None => {}
+                            }
                         }
                         _ => {}
                     }
                 }
+                "tree-move" => self.move_item(form["item"].as_str().unwrap_or_default(), form["to"].as_str().unwrap_or_default()),
                 "drop-request" => {
                     if let (Some((ci, ri)), "yes") = (self.dropping_request.take(), value) {
                         self.delete_request(ci, ri);
