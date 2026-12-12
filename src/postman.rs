@@ -1,12 +1,11 @@
 //! Postman collections (format v2.0 and v2.1) in and out.
 //!
 //! What this extension has no place for is left out on import and said so:
-//! scripts, file uploads, and auth other than Bearer, Basic and API key,
-//! which become headers.
+//! scripts, file uploads and auth other than Bearer, Basic and API key.
 
 use serde_json::{Value, json};
 
-use crate::model::{self, Collection, Request};
+use crate::model::{Auth, BodyMode, Collection, Kv, Request};
 
 const SCHEMA: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
 
@@ -19,37 +18,43 @@ pub fn import(text: &str) -> Result<(Collection, Vec<String>), String> {
     if !info.get("schema").and_then(Value::as_str).is_some_and(|s| s.contains("getpostman.com/json/collection/v2")) {
         return Err("This is not a Postman collection in format v2.0 or v2.1.".into());
     }
-    let mut c = Collection { name: str_of(info, "name").unwrap_or("Imported").to_owned(), ..Default::default() };
-    c.variables = list(v, "variable").iter().filter(|x| !x["disabled"].as_bool().unwrap_or(false)).filter_map(|x| Some((str_of(x, "key")?.to_owned(), text_of(&x["value"])))).collect();
     let mut left_out = Vec::new();
-    let auth = auth_header(v.get("auth"), &mut left_out);
-    if v.get("event").and_then(Value::as_array).is_some_and(|e| !e.is_empty()) {
-        left_out.push("the collection's scripts".into());
+    let mut c = Collection { name: str_of(info, "name").unwrap_or("Imported").to_owned(), ..Default::default() };
+    c.variables = list(v, "variable").iter().filter_map(|x| kv(x, "key")).collect();
+    c.auth = match auth(v.get("auth"), &mut left_out) {
+        Auth::Inherit => Auth::None,
+        a => a,
+    };
+    if has_events(v) {
+        left_out.push("scripts".into());
     }
-    items(list(v, "item"), &[], auth.as_ref(), &mut c.requests, &mut left_out);
+    items(list(v, "item"), &[], None, &mut c.requests, &mut left_out);
     left_out.dedup();
     Ok((c, left_out))
 }
 
-fn items(found: &[Value], folder: &[String], auth: Option<&(String, String)>, out: &mut Vec<Request>, left_out: &mut Vec<String>) {
+fn items(found: &[Value], folder: &[String], folder_auth: Option<&Auth>, out: &mut Vec<Request>, left_out: &mut Vec<String>) {
     for item in found {
         let name = str_of(item, "name").unwrap_or("Untitled").to_owned();
-        if item.get("event").and_then(Value::as_array).is_some_and(|e| !e.is_empty()) {
+        if has_events(item) {
             left_out.push("scripts".into());
         }
         let Some(r) = item.get("request") else {
-            // A folder: its own auth, if any, for what is in it.
-            let own = item.get("auth").map(|a| auth_header(Some(a), left_out));
-            let auth = own.as_ref().map_or(auth, Option::as_ref);
+            // A folder: its own auth, if it has one, for what is in it.
+            let own = item.get("auth").map(|a| auth(Some(a), left_out)).filter(|a| *a != Auth::Inherit);
             let inner: Vec<String> = folder.iter().cloned().chain([name]).collect();
-            items(list(item, "item"), &inner, auth, out, left_out);
+            items(list(item, "item"), &inner, own.as_ref().or(folder_auth), out, left_out);
             continue;
         };
-        out.push(request(name, folder, r, auth, left_out));
+        let mut req = request(name, folder, r, left_out);
+        if let (Auth::Inherit, Some(a)) = (&req.auth, folder_auth) {
+            req.auth = a.clone();
+        }
+        out.push(req);
     }
 }
 
-fn request(name: String, folder: &[String], r: &Value, auth: Option<&(String, String)>, left_out: &mut Vec<String>) -> Request {
+fn request(name: String, folder: &[String], r: &Value, left_out: &mut Vec<String>) -> Request {
     let mut req = Request { folder: folder.to_vec(), ..Request::new(&name) };
     // In v2 a request may be just its url.
     if let Some(url) = r.as_str() {
@@ -61,42 +66,37 @@ fn request(name: String, folder: &[String], r: &Value, auth: Option<&(String, St
         Value::String(s) => s.clone(),
         u => str_of(u, "raw").map(str::to_owned).unwrap_or_else(|| url_parts(u)),
     };
-    let mut headers: Vec<(String, String, bool)> =
-        list(r, "header").iter().filter_map(|h| Some((str_of(h, "key")?.to_owned(), text_of(&h["value"]), !h["disabled"].as_bool().unwrap_or(false)))).collect();
-    // A request's own auth wins over its folder's; "noauth" means none at all.
-    let own = r.get("auth").map(|a| auth_header(Some(a), left_out));
-    let auth = own.as_ref().map_or(auth.cloned(), Clone::clone);
-    if let Some((n, v)) = auth.filter(|(n, _)| !headers.iter().any(|(h, _, _)| h.eq_ignore_ascii_case(n))) {
-        headers.push((n, v, true));
-    }
+    // Parameters turned off are not in the raw url; Postman keeps them in the query list.
+    req.params_off = list(&r["url"], "query").iter().filter_map(|q| kv(q, "key")).filter(|q| !q.on).collect();
+    req.headers = list(r, "header").iter().filter_map(|h| kv(h, "key")).collect();
+    req.auth = auth(r.get("auth"), left_out);
     let body = &r["body"];
     match str_of(body, "mode") {
-        Some("raw") => req.body = text_of(&body["raw"]),
-        Some("urlencoded") => {
-            req.body = list(body, "urlencoded")
-                .iter()
-                .filter(|p| !p["disabled"].as_bool().unwrap_or(false))
-                .filter_map(|p| Some(format!("{}={}", encode(str_of(p, "key")?), encode(&text_of(&p["value"])))))
-                .collect::<Vec<_>>()
-                .join("&");
-            if !headers.iter().any(|(h, _, _)| h.eq_ignore_ascii_case("content-type")) {
-                headers.push(("Content-Type".into(), "application/x-www-form-urlencoded".into(), true));
-            }
+        Some("raw") => {
+            req.body = text_of(&body["raw"]);
+            let json = body["options"]["raw"]["language"].as_str() == Some("json") || serde_json::from_str::<Value>(&req.body).is_ok();
+            req.body_mode = if json { BodyMode::Json } else { BodyMode::Text };
         }
-        Some("graphql") => req.body = json!({ "query": body["graphql"]["query"], "variables": serde_json::from_str::<Value>(body["graphql"]["variables"].as_str().unwrap_or("{}")).unwrap_or(json!({})) }).to_string(),
+        Some("urlencoded") => {
+            req.body_mode = BodyMode::Form;
+            req.form = list(body, "urlencoded").iter().filter_map(|p| kv(p, "key")).collect();
+        }
+        Some("graphql") => {
+            req.body_mode = BodyMode::Json;
+            let variables = serde_json::from_str::<Value>(body["graphql"]["variables"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
+            req.body = serde_json::to_string_pretty(&json!({ "query": body["graphql"]["query"], "variables": variables })).unwrap_or_default();
+        }
         Some("formdata") => left_out.push("form-data bodies".into()),
         Some("file") => left_out.push("file bodies".into()),
         _ => {}
     }
-    req.headers = model::header_text(&headers);
     req
 }
 
-/// The header an auth stands for: Bearer, Basic or an API key in a header.
-/// None for no auth; others are left out and said so.
-fn auth_header(auth: Option<&Value>, left_out: &mut Vec<String>) -> Option<(String, String)> {
-    let auth = auth?;
-    let kind = str_of(auth, "type")?;
+/// A Postman auth: inherit when there is none, `noauth` for none.
+fn auth(auth: Option<&Value>, left_out: &mut Vec<String>) -> Auth {
+    let Some(auth) = auth.filter(|a| !a.is_null()) else { return Auth::Inherit };
+    let Some(kind) = str_of(auth, "type") else { return Auth::Inherit };
     // v2.1 keeps each value as [{key, value}], v2.0 as {key: value}.
     let get = |key: &str| -> String {
         match &auth[kind] {
@@ -105,13 +105,13 @@ fn auth_header(auth: Option<&Value>, left_out: &mut Vec<String>) -> Option<(Stri
         }
     };
     match kind {
-        "noauth" => None,
-        "bearer" => Some(("Authorization".into(), format!("Bearer {}", get("token")))),
-        "basic" => Some(("Authorization".into(), format!("Basic {}", model::base64(format!("{}:{}", get("username"), get("password")).as_bytes())))),
-        "apikey" if get("in") != "query" => Some((get("key"), get("value"))),
+        "noauth" => Auth::None,
+        "bearer" => Auth::Bearer { token: get("token") },
+        "basic" => Auth::Basic { username: get("username"), password: get("password") },
+        "apikey" if get("in") != "query" => Auth::ApiKey { key: get("key"), value: get("value") },
         other => {
             left_out.push(format!("{other} auth"));
-            None
+            Auth::Inherit
         }
     }
 }
@@ -130,7 +130,7 @@ fn url_parts(u: &Value) -> String {
     if !path.is_empty() {
         url += &format!("/{path}");
     }
-    let query: Vec<String> = list(u, "query").iter().filter(|q| !q["disabled"].as_bool().unwrap_or(false)).filter_map(|q| Some(format!("{}={}", str_of(q, "key")?, text_of(&q["value"])))).collect();
+    let query: Vec<String> = list(u, "query").iter().filter_map(|q| kv(q, "key")).filter(|q| q.on).map(|q| format!("{}={}", q.key, q.value)).collect();
     if !query.is_empty() {
         url += &format!("?{}", query.join("&"));
     }
@@ -152,23 +152,55 @@ pub fn export(c: &Collection) -> String {
             };
             level = level[at]["item"].as_array_mut().expect("a folder holds items");
         }
-        let header: Vec<Value> = model::headers(&r.headers).into_iter().map(|(k, v, sent)| if sent { json!({ "key": k, "value": v }) } else { json!({ "key": k, "value": v, "disabled": true }) }).collect();
-        let mut request = json!({ "method": r.method, "header": header, "url": { "raw": r.url } });
-        if !r.body.is_empty() {
-            let language = if serde_json::from_str::<Value>(&r.body).is_ok() { "json" } else { "text" };
-            request["body"] = json!({ "mode": "raw", "raw": r.body, "options": { "raw": { "language": language } } });
+        let query: Vec<Value> = r.params().iter().map(kv_json).collect();
+        let mut request = json!({ "method": r.method, "header": r.headers.iter().map(kv_json).collect::<Vec<_>>(), "url": { "raw": r.url, "query": query } });
+        if let Some(a) = auth_json(&r.auth) {
+            request["auth"] = a;
+        }
+        match r.body_mode {
+            BodyMode::None => {}
+            BodyMode::Json | BodyMode::Text => {
+                let language = if r.body_mode == BodyMode::Json { "json" } else { "text" };
+                request["body"] = json!({ "mode": "raw", "raw": r.body, "options": { "raw": { "language": language } } });
+            }
+            BodyMode::Form => request["body"] = json!({ "mode": "urlencoded", "urlencoded": r.form.iter().map(kv_json).collect::<Vec<_>>() }),
         }
         level.push(json!({ "name": r.name, "request": request }));
     }
-    let variable: Vec<Value> = c.variables.iter().map(|(k, v)| json!({ "key": k, "value": v })).collect();
-    let file = json!({ "info": { "name": c.name, "schema": SCHEMA }, "item": root, "variable": variable });
+    let mut file = json!({ "info": { "name": c.name, "schema": SCHEMA }, "item": root, "variable": c.variables.iter().map(kv_json).collect::<Vec<_>>() });
+    if let Some(a) = auth_json(&c.auth) {
+        file["auth"] = a;
+    }
     serde_json::to_string_pretty(&file).unwrap_or_default()
+}
+
+fn auth_json(a: &Auth) -> Option<Value> {
+    let pairs = |kind: &str, list: &[(&str, &str)]| json!({ "type": kind, kind: list.iter().map(|(k, v)| json!({ "key": k, "value": v, "type": "string" })).collect::<Vec<_>>() });
+    match a {
+        Auth::Inherit => None,
+        Auth::None => Some(json!({ "type": "noauth" })),
+        Auth::Bearer { token } => Some(pairs("bearer", &[("token", token)])),
+        Auth::Basic { username, password } => Some(pairs("basic", &[("username", username), ("password", password)])),
+        Auth::ApiKey { key, value } => Some(pairs("apikey", &[("key", key), ("value", value), ("in", "header")])),
+    }
+}
+
+fn kv_json(p: &Kv) -> Value {
+    if p.on { json!({ "key": p.key, "value": p.value }) } else { json!({ "key": p.key, "value": p.value, "disabled": true }) }
 }
 
 /// A file name for an export: the collection's name, safe on every system.
 pub fn file_name(c: &Collection) -> String {
     let base: String = c.name.chars().map(|ch| if ch.is_alphanumeric() || matches!(ch, '-' | '_' | ' ') { ch } else { '_' }).collect();
     format!("{}.postman_collection.json", if base.trim().is_empty() { "collection" } else { base.trim() })
+}
+
+fn has_events(v: &Value) -> bool {
+    v.get("event").and_then(Value::as_array).is_some_and(|e| !e.is_empty())
+}
+
+fn kv(v: &Value, key: &str) -> Option<Kv> {
+    Some(Kv { key: str_of(v, key)?.to_owned(), value: text_of(&v["value"]), on: !v["disabled"].as_bool().unwrap_or(false) })
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -188,17 +220,6 @@ fn text_of(v: &Value) -> String {
     }
 }
 
-/// Percent-encoding for a form body.
-fn encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-            b' ' => "+".into(),
-            b => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,37 +230,39 @@ mod tests {
       "variable": [{ "key": "base", "value": "https://api.shop.test" }, { "key": "token", "value": "abc" }],
       "item": [
         { "name": "Users", "item": [
-          { "name": "List users", "request": { "method": "GET", "header": [{ "key": "Accept", "value": "application/json" }, { "key": "X-Debug", "value": "1", "disabled": true }], "url": { "raw": "{{base}}/users?page=1" } } },
-          { "name": "Admin", "item": [
-            { "name": "Create user", "event": [{ "listen": "test" }], "request": { "method": "post", "auth": { "type": "basic", "basic": [{ "key": "username", "value": "user" }, { "key": "password", "value": "pass" }] }, "header": [], "body": { "mode": "raw", "raw": "{\"name\":\"Ann\"}" }, "url": "{{base}}/users" } }
+          { "name": "List users", "request": { "method": "GET", "header": [{ "key": "Accept", "value": "application/json" }, { "key": "X-Debug", "value": "1", "disabled": true }], "url": { "raw": "{{base}}/users?page=1", "query": [{ "key": "page", "value": "1" }, { "key": "q", "value": "ann", "disabled": true }] } } },
+          { "name": "Admin", "auth": { "type": "apikey", "apikey": [{ "key": "key", "value": "X-Key" }, { "key": "value", "value": "k1" }] }, "item": [
+            { "name": "Create user", "event": [{ "listen": "test" }], "request": { "method": "post", "header": [], "body": { "mode": "raw", "raw": "{\"name\":\"Ann\"}", "options": { "raw": { "language": "json" } } }, "url": "{{base}}/users" } },
+            { "name": "Basic", "request": { "method": "GET", "auth": { "type": "basic", "basic": [{ "key": "username", "value": "u" }, { "key": "password", "value": "p" }] }, "url": "{{base}}/me" } }
           ] }
         ] },
-        { "name": "Login", "request": { "method": "POST", "auth": { "type": "noauth" }, "body": { "mode": "urlencoded", "urlencoded": [{ "key": "user", "value": "a b" }, { "key": "pw", "value": "x&y" }] }, "url": { "protocol": "https", "host": ["api", "shop", "test"], "path": ["login"] } } },
+        { "name": "Login", "request": { "method": "POST", "auth": { "type": "noauth" }, "body": { "mode": "urlencoded", "urlencoded": [{ "key": "user", "value": "a b" }] }, "url": { "protocol": "https", "host": ["api", "shop", "test"], "path": ["login"] } } },
         { "name": "Upload", "request": { "method": "POST", "auth": { "type": "oauth2" }, "body": { "mode": "formdata", "formdata": [] }, "url": "{{base}}/files" } }
       ]
     }"#;
 
     #[test]
-    fn imports_folders_auth_bodies_and_variables_and_says_what_it_left_out() {
+    fn imports_folders_auth_bodies_params_and_variables_and_says_what_it_left_out() {
         let (c, left_out) = import(FILE).unwrap();
         assert_eq!(c.name, "Shop");
-        assert_eq!(c.variables, vec![("base".into(), "https://api.shop.test".into()), ("token".into(), "abc".into())]);
-        let labels: Vec<String> = c.requests.iter().map(Request::label).collect();
-        assert_eq!(labels, ["Users / List users", "Users / Admin / Create user", "Login", "Upload"]);
+        assert_eq!(c.auth, Auth::Bearer { token: "{{token}}".into() });
+        assert_eq!(c.variables, vec![Kv::new("base", "https://api.shop.test"), Kv::new("token", "abc")]);
+        let paths: Vec<String> = c.requests.iter().map(|r| r.path().join(" / ")).collect();
+        assert_eq!(paths, ["Users / List users", "Users / Admin / Create user", "Users / Admin / Basic", "Login", "Upload"]);
 
         let list = &c.requests[0];
-        assert_eq!(list.url, "{{base}}/users?page=1");
-        assert_eq!(list.headers, "Accept: application/json\n# X-Debug: 1\nAuthorization: Bearer {{token}}");
+        assert_eq!(list.auth, Auth::Inherit);
+        assert_eq!(list.headers[1], Kv { on: false, ..Kv::new("X-Debug", "1") });
+        assert_eq!(list.params(), vec![Kv::new("page", "1"), Kv { on: false, ..Kv::new("q", "ann") }]);
 
         let create = &c.requests[1];
-        assert_eq!(create.method, "POST");
-        assert_eq!(create.headers, "Authorization: Basic dXNlcjpwYXNz", "its own auth wins");
-        assert_eq!(create.body, "{\"name\":\"Ann\"}");
+        assert_eq!((create.method.as_str(), &create.body_mode, create.body.as_str()), ("POST", &BodyMode::Json, "{\"name\":\"Ann\"}"));
+        assert_eq!(create.auth, Auth::ApiKey { key: "X-Key".into(), value: "k1".into() }, "its folder's auth");
+        assert_eq!(c.requests[2].auth, Auth::Basic { username: "u".into(), password: "p".into() }, "its own auth wins");
 
-        let login = &c.requests[2];
-        assert_eq!(login.url, "https://api.shop.test/login");
-        assert_eq!(login.body, "user=a+b&pw=x%26y");
-        assert_eq!(login.headers, "Content-Type: application/x-www-form-urlencoded", "noauth sends no Authorization");
+        let login = &c.requests[3];
+        assert_eq!((login.url.as_str(), &login.auth), ("https://api.shop.test/login", &Auth::None));
+        assert_eq!((&login.body_mode, &login.form), (&BodyMode::Form, &vec![Kv::new("user", "a b")]));
 
         assert!(left_out.contains(&"scripts".to_owned()));
         assert!(left_out.contains(&"oauth2 auth".to_owned()));
@@ -254,8 +277,7 @@ mod tests {
         assert!(left_out.is_empty());
         let file: Value = serde_json::from_str(&export(&c)).unwrap();
         assert_eq!(file["info"]["schema"], SCHEMA);
-        assert_eq!(file["item"][0]["name"], "Users", "folders are rebuilt");
-        assert_eq!(file["item"][0]["item"][1]["item"][0]["name"], "Create user");
+        assert_eq!(file["item"][0]["item"][1]["item"][0]["name"], "Create user", "folders are rebuilt");
     }
 
     #[test]
