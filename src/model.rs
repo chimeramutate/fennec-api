@@ -5,11 +5,112 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Collection {
     pub name: String,
-    /// `{{key}}` in a url, header or body is replaced by its value when sent.
+    /// `{{key}}` in a url, header, auth or body takes its value when sent.
     #[serde(default)]
-    pub variables: Vec<(String, String)>,
+    pub variables: Vec<Kv>,
+    /// What a request with `Auth::Inherit` sends.
+    #[serde(default)]
+    pub auth: Auth,
     #[serde(default)]
     pub requests: Vec<Request>,
+}
+
+/// A key, a value, and whether it is sent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Kv {
+    pub key: String,
+    pub value: String,
+    #[serde(default = "yes")]
+    pub on: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Kv {
+    pub fn new(key: &str, value: &str) -> Kv {
+        Kv { key: key.into(), value: value.into(), on: true }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Auth {
+    /// The collection's.
+    #[default]
+    Inherit,
+    None,
+    Bearer { token: String },
+    Basic { username: String, password: String },
+    /// A header of its own name.
+    ApiKey { key: String, value: String },
+}
+
+pub const AUTHS: [&str; 5] = ["Inherit from collection", "No auth", "Bearer token", "Basic auth", "API key"];
+
+impl Auth {
+    pub fn label(&self) -> &'static str {
+        AUTHS[match self {
+            Auth::Inherit => 0,
+            Auth::None => 1,
+            Auth::Bearer { .. } => 2,
+            Auth::Basic { .. } => 3,
+            Auth::ApiKey { .. } => 4,
+        }]
+    }
+
+    pub fn from_label(label: &str) -> Auth {
+        match label {
+            "No auth" => Auth::None,
+            "Bearer token" => Auth::Bearer { token: String::new() },
+            "Basic auth" => Auth::Basic { username: String::new(), password: String::new() },
+            "API key" => Auth::ApiKey { key: String::new(), value: String::new() },
+            _ => Auth::Inherit,
+        }
+    }
+
+    /// The header it sends, if any.
+    pub fn header(&self) -> Option<(String, String)> {
+        match self {
+            Auth::Bearer { token } => Some(("Authorization".into(), format!("Bearer {token}"))),
+            Auth::Basic { username, password } => Some(("Authorization".into(), format!("Basic {}", base64(format!("{username}:{password}").as_bytes())))),
+            Auth::ApiKey { key, value } if !key.is_empty() => Some((key.clone(), value.clone())),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyMode {
+    #[default]
+    None,
+    Json,
+    Text,
+    Form,
+}
+
+pub const BODIES: [&str; 4] = ["None", "JSON", "Text", "Form URL Encoded"];
+
+impl BodyMode {
+    pub fn label(&self) -> &'static str {
+        BODIES[match self {
+            BodyMode::None => 0,
+            BodyMode::Json => 1,
+            BodyMode::Text => 2,
+            BodyMode::Form => 3,
+        }]
+    }
+
+    pub fn from_label(label: &str) -> BodyMode {
+        match label {
+            "JSON" => BodyMode::Json,
+            "Text" => BodyMode::Text,
+            "Form URL Encoded" => BodyMode::Form,
+            _ => BodyMode::None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -19,47 +120,95 @@ pub struct Request {
     #[serde(default)]
     pub folder: Vec<String>,
     pub method: String,
+    /// With its query: the parameters that are on.
     pub url: String,
-    /// One `Name: value` per line; a line starting with `#` is kept but not sent.
+    /// Query parameters turned off, kept out of the url.
     #[serde(default)]
-    pub headers: String,
+    pub params_off: Vec<Kv>,
+    #[serde(default)]
+    pub headers: Vec<Kv>,
+    #[serde(default)]
+    pub auth: Auth,
+    #[serde(default)]
+    pub body_mode: BodyMode,
+    /// For JSON and Text.
     #[serde(default)]
     pub body: String,
+    /// For Form URL Encoded.
+    #[serde(default)]
+    pub form: Vec<Kv>,
 }
 
 impl Request {
     pub fn new(name: &str) -> Request {
-        Request { name: name.into(), folder: Vec::new(), method: "GET".into(), url: String::new(), headers: String::new(), body: String::new() }
+        Request {
+            name: name.into(),
+            folder: Vec::new(),
+            method: "GET".into(),
+            url: String::new(),
+            params_off: Vec::new(),
+            headers: Vec::new(),
+            auth: Auth::Inherit,
+            body_mode: BodyMode::None,
+            body: String::new(),
+            form: Vec::new(),
+        }
     }
 
-    /// Where it shows in the list: its folders, then its name.
-    pub fn label(&self) -> String {
-        self.folder.iter().map(String::as_str).chain([self.name.as_str()]).collect::<Vec<_>>().join(" / ")
+    /// Its folders, then its name.
+    pub fn path(&self) -> Vec<&str> {
+        self.folder.iter().map(String::as_str).chain([self.name.as_str()]).collect()
+    }
+
+    /// The query parameters: those in the url, then those turned off.
+    pub fn params(&self) -> Vec<Kv> {
+        let query = self.url.split_once('?').map_or("", |(_, q)| q);
+        let query = query.split('#').next().unwrap_or_default();
+        query.split('&').filter(|p| !p.is_empty()).map(|p| p.split_once('=').map_or_else(|| Kv::new(p, ""), |(k, v)| Kv::new(k, v))).chain(self.params_off.iter().cloned()).collect()
+    }
+
+    /// Puts `params` back: those on into the url's query, the rest aside.
+    pub fn set_params(&mut self, params: Vec<Kv>) {
+        let (base, fragment) = match self.url.split_once('#') {
+            Some((u, f)) => (u.to_owned(), format!("#{f}")),
+            None => (self.url.clone(), String::new()),
+        };
+        let base = base.split_once('?').map_or(base.as_str(), |(b, _)| b).to_owned();
+        let query: Vec<String> = params.iter().filter(|p| p.on).map(|p| if p.value.is_empty() { p.key.clone() } else { format!("{}={}", p.key, p.value) }).collect();
+        self.url = if query.is_empty() { format!("{base}{fragment}") } else { format!("{base}?{}{fragment}", query.join("&")) };
+        self.params_off = params.into_iter().filter(|p| !p.on).collect();
+    }
+
+    /// What goes on the wire, with `{{variables}}` of `c` filled in: the
+    /// headers on, the auth header and a content type when the body has one
+    /// and no header names it. `Err` names the variables with no value.
+    pub fn wire(&self, c: &Collection) -> Result<(String, Vec<(String, String)>, String), String> {
+        let auth = if self.auth == Auth::Inherit { &c.auth } else { &self.auth };
+        let mut headers: Vec<(String, String)> = self.headers.iter().filter(|h| h.on && !h.key.is_empty()).map(|h| (h.key.clone(), h.value.clone())).collect();
+        let has = |headers: &[(String, String)], name: &str| headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(name));
+        if let Some((n, v)) = auth.header().filter(|(n, _)| !has(&headers, n)) {
+            headers.push((n, v));
+        }
+        let (body, kind) = match self.body_mode {
+            BodyMode::None => (String::new(), None),
+            BodyMode::Json => (self.body.clone(), Some("application/json")),
+            BodyMode::Text => (self.body.clone(), Some("text/plain")),
+            BodyMode::Form => (self.form.iter().filter(|p| p.on).map(|p| format!("{}={}", encode(&p.key), encode(&p.value))).collect::<Vec<_>>().join("&"), Some("application/x-www-form-urlencoded")),
+        };
+        if let Some(kind) = kind.filter(|_| !has(&headers, "content-type")) {
+            headers.push(("Content-Type".into(), kind.into()));
+        }
+        let vars: Vec<(String, String)> = c.variables.iter().filter(|v| v.on).map(|v| (v.key.clone(), v.value.clone())).collect();
+        let all = format!("{} {} {}", self.url, headers.iter().map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(" "), body);
+        let missing = unknown(&all, &vars);
+        if !missing.is_empty() {
+            return Err(format!("No value for {}. Add it to the collection's variables.", missing.iter().map(|k| format!("{{{{{k}}}}}")).collect::<Vec<_>>().join(", ")));
+        }
+        Ok((fill(&self.url, &vars), headers.into_iter().map(|(n, v)| (fill(&n, &vars), fill(&v, &vars))).collect(), fill(&body, &vars)))
     }
 }
 
 pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
-
-/// The header lines as (name, value, sent).
-pub fn headers(text: &str) -> Vec<(String, String, bool)> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let (sent, line) = match line.strip_prefix('#') {
-                Some(rest) => (false, rest.trim_start()),
-                None => (true, line),
-            };
-            let (name, value) = line.split_once(':')?;
-            let name = name.trim();
-            (!name.is_empty()).then(|| (name.to_owned(), value.trim().to_owned(), sent))
-        })
-        .collect()
-}
-
-/// Header lines from (name, value, sent).
-pub fn header_text(list: &[(String, String, bool)]) -> String {
-    list.iter().map(|(n, v, sent)| format!("{}{n}: {v}", if *sent { "" } else { "# " })).collect::<Vec<_>>().join("\n")
-}
 
 /// `text` with each `{{key}}` of `variables` replaced; unknown ones stay.
 pub fn fill(text: &str, variables: &[(String, String)]) -> String {
@@ -94,15 +243,14 @@ pub fn unknown(text: &str, variables: &[(String, String)]) -> Vec<String> {
     found
 }
 
-/// Variables as `key = value` lines, to edit them as text.
-pub fn variable_text(list: &[(String, String)]) -> String {
-    list.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join("\n")
-}
-
-pub fn variables(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
-        .filter(|(k, _)| !k.is_empty())
+/// Percent-encoding for a form body.
+pub fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b' ' => "+".into(),
+            b => format!("%{b:02X}"),
+        })
         .collect()
 }
 
@@ -165,20 +313,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn header_lines_round_trip_and_hash_turns_one_off() {
-        let text = "Accept: application/json\n# X-Debug: 1\nbad line\nAuthorization: Bearer a:b";
-        let list = headers(text);
-        assert_eq!(list, vec![("Accept".into(), "application/json".into(), true), ("X-Debug".into(), "1".into(), false), ("Authorization".into(), "Bearer a:b".into(), true)]);
-        assert_eq!(header_text(&list), "Accept: application/json\n# X-Debug: 1\nAuthorization: Bearer a:b");
+    fn params_follow_the_url_and_off_ones_stay_aside() {
+        let mut r = Request { url: "{{base}}/users?page=1&q=ann#top".into(), ..Request::new("r") };
+        assert_eq!(r.params(), vec![Kv::new("page", "1"), Kv::new("q", "ann")]);
+        r.set_params(vec![Kv::new("page", "2"), Kv { on: false, ..Kv::new("q", "ann") }, Kv::new("sort", "")]);
+        assert_eq!(r.url, "{{base}}/users?page=2&sort#top");
+        assert_eq!(r.params().last(), Some(&Kv { on: false, ..Kv::new("q", "ann") }));
+        r.set_params(vec![]);
+        assert_eq!(r.url, "{{base}}/users#top");
+    }
+
+    #[test]
+    fn the_wire_fills_variables_adds_auth_and_a_content_type() {
+        let c = Collection { variables: vec![Kv::new("base", "http://x.test"), Kv::new("t", "abc")], auth: Auth::Bearer { token: "{{t}}".into() }, ..Default::default() };
+        let r = Request { method: "POST".into(), url: "{{base}}/u".into(), headers: vec![Kv::new("Accept", "*/*"), Kv { on: false, ..Kv::new("X-Off", "1") }], body_mode: BodyMode::Json, body: "{}".into(), ..Request::new("r") };
+        let (url, headers, body) = r.wire(&c).unwrap();
+        assert_eq!(url, "http://x.test/u");
+        assert_eq!(headers, vec![("Accept".into(), "*/*".into()), ("Authorization".into(), "Bearer abc".into()), ("Content-Type".into(), "application/json".into())]);
+        assert_eq!(body, "{}");
+
+        let form = Request { body_mode: BodyMode::Form, form: vec![Kv::new("user", "a b"), Kv::new("pw", "x&y")], auth: Auth::None, ..Request::new("f") };
+        let (_, headers, body) = form.wire(&c).unwrap();
+        assert_eq!(body, "user=a+b&pw=x%26y");
+        assert_eq!(headers, vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())], "no auth sends none");
+
+        let missing = Request { url: "{{nope}}/x".into(), ..Request::new("m") };
+        assert!(missing.wire(&c).unwrap_err().contains("{{nope}}"));
     }
 
     #[test]
     fn variables_fill_in_and_unknown_ones_stay() {
-        let vars = vec![("host".to_owned(), "api.example.com".to_owned()), ("id".to_owned(), "7".to_owned())];
-        assert_eq!(fill("https://{{host}}/users/{{ id }}?t={{token}}", &vars), "https://api.example.com/users/7?t={{token}}");
-        assert_eq!(unknown("{{host}} {{token}} {{token}}", &vars), vec!["token".to_owned()]);
+        let vars = vec![("host".to_owned(), "api.example.com".to_owned())];
+        assert_eq!(fill("https://{{host}}/{{ id }}", &vars), "https://api.example.com/{{ id }}");
         assert_eq!(fill("{{open", &vars), "{{open");
-        assert_eq!(variables(&variable_text(&vars)), vars);
     }
 
     #[test]
