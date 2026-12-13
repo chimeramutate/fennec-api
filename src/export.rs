@@ -87,6 +87,9 @@ pub fn insomnia(c: &Collection) -> String {
             Auth::Bearer { token } => json!({ "type": "bearer", "token": tag(token) }),
             Auth::Basic { username, password } => json!({ "type": "basic", "username": tag(username), "password": tag(password) }),
             Auth::ApiKey { key, value } => json!({ "type": "apikey", "key": key, "value": tag(value), "addTo": "header" }),
+            Auth::Digest { username, password } => json!({ "type": "digest", "username": tag(username), "password": tag(password) }),
+            Auth::Aws { access_key, secret_key, region, service, session_token } => json!({ "type": "iam", "accessKeyId": tag(access_key), "secretAccessKey": tag(secret_key), "region": tag(region), "service": tag(service), "sessionToken": tag(session_token) }),
+            Auth::OAuth2(o) => json!({ "type": "oauth2", "grantType": o.grant, "accessTokenUrl": tag(&o.token_url), "clientId": tag(&o.client_id), "clientSecret": tag(&o.client_secret), "scope": tag(&o.scope), "username": tag(&o.username), "password": tag(&o.password), "credentialsInBody": o.in_body }),
             Auth::Inherit | Auth::None => json!({}),
         };
         let (method, body) = if r.kind == Kind::Graphql {
@@ -129,6 +132,9 @@ pub fn bruno(c: &Collection) -> String {
         Auth::Bearer { token } => json!({ "mode": "bearer", "bearer": { "token": token } }),
         Auth::Basic { username, password } => json!({ "mode": "basic", "basic": { "username": username, "password": password } }),
         Auth::ApiKey { key, value } => json!({ "mode": "apikey", "apikey": { "key": key, "value": value, "placement": "header" } }),
+        Auth::Digest { username, password } => json!({ "mode": "digest", "digest": { "username": username, "password": password } }),
+        Auth::Aws { access_key, secret_key, region, service, session_token } => json!({ "mode": "awsv4", "awsv4": { "accessKeyId": access_key, "secretAccessKey": secret_key, "sessionToken": session_token, "service": service, "region": region, "profileName": "" } }),
+        Auth::OAuth2(o) => json!({ "mode": "oauth2", "oauth2": { "grantType": o.grant, "accessTokenUrl": o.token_url, "clientId": o.client_id, "clientSecret": o.client_secret, "scope": o.scope, "username": o.username, "password": o.password } }),
     };
     let mut items: Vec<Value> = Vec::new();
     for (i, r) in c.requests.iter().enumerate() {
@@ -296,6 +302,12 @@ pub fn openapi(c: &Collection) -> String {
             Auth::Bearer { .. } => Some(("bearerAuth".to_owned(), json!({ "type": "http", "scheme": "bearer" }))),
             Auth::Basic { .. } => Some(("basicAuth".to_owned(), json!({ "type": "http", "scheme": "basic" }))),
             Auth::ApiKey { key, .. } => Some((format!("apiKey_{key}"), json!({ "type": "apiKey", "in": "header", "name": key }))),
+            Auth::Digest { .. } => Some(("digestAuth".to_owned(), json!({ "type": "http", "scheme": "digest" }))),
+            Auth::Aws { .. } => Some(("awsSigV4".to_owned(), json!({ "type": "apiKey", "in": "header", "name": "Authorization", "description": "AWS Signature v4" }))),
+            Auth::OAuth2(o) => {
+                let flow = if o.grant == "password" { "password" } else { "clientCredentials" };
+                Some(("oauth2".to_owned(), json!({ "type": "oauth2", "flows": { flow: { "tokenUrl": o.token_url, "scopes": {} } } })))
+            }
             Auth::Inherit | Auth::None => None,
         };
         if let Some((name, s)) = scheme {

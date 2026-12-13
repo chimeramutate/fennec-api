@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use crate::model::{Auth, BodyMode, Collection, Environment, Example, Folder, Kind, Kv, RAW, Request};
+use crate::model::{Auth, BodyMode, Collection, Environment, Example, Folder, Kind, Kv, OAuth2, RAW, Request};
 
 const SCHEMA: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
 
@@ -170,6 +170,25 @@ fn auth(auth: Option<&Value>, left_out: &mut Vec<String>) -> Auth {
         "bearer" => Auth::Bearer { token: get("token") },
         "basic" => Auth::Basic { username: get("username"), password: get("password") },
         "apikey" if get("in") != "query" => Auth::ApiKey { key: get("key"), value: get("value") },
+        "digest" => Auth::Digest { username: get("username"), password: get("password") },
+        "awsv4" => Auth::Aws { access_key: get("accessKey"), secret_key: get("secretKey"), region: get("region"), service: get("service"), session_token: get("sessionToken") },
+        // Postman's grant when it names none is authorization code, which needs a browser.
+        "oauth2" if matches!(get("grant_type").as_str(), "client_credentials" | "password_credentials") => Auth::OAuth2(Box::new(OAuth2 {
+            grant: if get("grant_type") == "password_credentials" { "password".into() } else { "client_credentials".into() },
+            token_url: get("accessTokenUrl"),
+            client_id: get("clientId"),
+            client_secret: get("clientSecret"),
+            scope: get("scope"),
+            username: get("username"),
+            password: get("password"),
+            in_body: get("client_authentication") == "body",
+            access_token: get("accessToken"),
+            ..OAuth2::default()
+        })),
+        "oauth2" => {
+            left_out.push("OAuth 2.0 by authorization code or implicit grant".into());
+            Auth::Inherit
+        }
         other => {
             left_out.push(format!("{other} auth"));
             Auth::Inherit
@@ -284,6 +303,13 @@ fn auth_json(a: &Auth) -> Option<Value> {
         Auth::Bearer { token } => Some(pairs("bearer", &[("token", token)])),
         Auth::Basic { username, password } => Some(pairs("basic", &[("username", username), ("password", password)])),
         Auth::ApiKey { key, value } => Some(pairs("apikey", &[("key", key), ("value", value), ("in", "header")])),
+        Auth::Digest { username, password } => Some(pairs("digest", &[("username", username), ("password", password)])),
+        Auth::Aws { access_key, secret_key, region, service, session_token } => Some(pairs("awsv4", &[("accessKey", access_key), ("secretKey", secret_key), ("region", region), ("service", service), ("sessionToken", session_token)])),
+        Auth::OAuth2(o) => {
+            let grant = if o.grant == "password" { "password_credentials" } else { "client_credentials" };
+            let how = if o.in_body { "body" } else { "header" };
+            Some(pairs("oauth2", &[("grant_type", grant), ("accessTokenUrl", &o.token_url), ("clientId", &o.client_id), ("clientSecret", &o.client_secret), ("scope", &o.scope), ("username", &o.username), ("password", &o.password), ("client_authentication", how), ("addTokenTo", "header")]))
+        }
     }
 }
 
@@ -393,7 +419,7 @@ mod tests {
         assert_eq!((&login.body_mode, &login.form), (&BodyMode::Form, &vec![Kv::new("user", "a b")]));
 
         assert!(!left_out.contains(&"scripts".to_owned()), "an event with no script is nothing to leave out");
-        assert!(left_out.contains(&"oauth2 auth".to_owned()));
+        assert!(left_out.contains(&"OAuth 2.0 by authorization code or implicit grant".to_owned()));
         let upload = &c.requests[4];
         assert_eq!((upload.body_mode, &upload.form_data, &upload.files), (BodyMode::Multipart, &vec![Kv::new("note", "hi")], &vec![Kv::new("doc", "/tmp/a.pdf")]));
         let back = import(&export(&c)).unwrap().0;
