@@ -34,7 +34,90 @@ var __scope = {
   has: function (k) { return __vars.some(function (x) { return x.key === k && x.on; }); },
   clear: function () { __vars.length = 0; },
   toObject: function () { var o = {}; __vars.forEach(function (x) { if (x.on) o[x.key] = x.value; }); return o; },
-  replaceIn: function (t) { return String(t).replace(/\{\{\s*([^}]+?)\s*\}\}/g, function (m, k) { return __scope.has(k) ? __scope.get(k) : m; }); },
+  replaceIn: function (t) {
+    return String(t).replace(/\{\{\s*([^}]+?)\s*\}\}/g, function (m, k) {
+      if (__scope.has(k)) return __scope.get(k);
+      var d = (__in.dynamic || {})[k];
+      if (d === undefined) d = __dynamic(k);
+      return d === undefined ? m : d;
+    });
+  },
+};
+
+// CryptoJS, as far as Postman scripts use it: hashes, HMACs and the Hex,
+// Base64 and Utf8 encodings. Bytes are hex inside; Rust does the work.
+function __Words(hex) { this.hex = hex; this.sigBytes = hex.length / 2; }
+__Words.prototype.toString = function (enc) { return (enc || CryptoJS.enc.Hex).stringify(this); };
+var __bytes = function (v) { return v instanceof __Words ? v.hex : __crypto('utf8', String(v)); };
+var __latin1 = function (s) {
+  return Array.prototype.map.call(String(s), function (c) {
+    var n = c.charCodeAt(0);
+    if (n > 255) throw new Error('The string has characters outside Latin1');
+    return (n < 16 ? '0' : '') + n.toString(16);
+  }).join('');
+};
+var __unlatin1 = function (hex) { var o = ''; for (var i = 0; i < hex.length; i += 2) o += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16)); return o; };
+var CryptoJS = {
+  enc: {
+    Hex: { stringify: function (w) { return w.hex; }, parse: function (s) { return new __Words(String(s).toLowerCase()); } },
+    Base64: { stringify: function (w) { return __crypto('b64', w.hex); }, parse: function (s) { return new __Words(__crypto('b64dec', String(s))); } },
+    Utf8: { stringify: function (w) { return __crypto('utf8dec', w.hex); }, parse: function (s) { return new __Words(__crypto('utf8', String(s))); } },
+    Latin1: { stringify: function (w) { return __unlatin1(w.hex); }, parse: function (s) { return new __Words(__latin1(s)); } },
+  },
+};
+['MD5', 'SHA1', 'SHA224', 'SHA256', 'SHA384', 'SHA512'].forEach(function (a) {
+  var name = a.toLowerCase();
+  CryptoJS[a] = function (m) { return new __Words(__crypto(name, __bytes(m))); };
+  CryptoJS['Hmac' + a] = function (m, k) { return new __Words(__crypto('hmac-' + name, __bytes(m), __bytes(k))); };
+});
+var btoa = function (s) { return __crypto('b64', __latin1(s)); };
+var atob = function (s) { return __unlatin1(__crypto('b64dec', String(s))); };
+var __uuid = function () { return __dynamic('$guid'); };
+var require = function (name) {
+  var mods = { 'crypto-js': CryptoJS, uuid: { v4: __uuid }, atob: atob, btoa: btoa };
+  if (Object.prototype.hasOwnProperty.call(mods, name)) return mods[name];
+  throw new Error("require('" + name + "') is not in Portix; crypto-js, uuid, atob and btoa are");
+};
+
+// The request's address in parts. The query stays as written, {{variables}} and all.
+var __parts = function () {
+  var u = __req.url, h = u.indexOf('#'), frag = h >= 0 ? u.slice(h) : '';
+  if (h >= 0) u = u.slice(0, h);
+  var q = u.indexOf('?'), base = q >= 0 ? u.slice(0, q) : u;
+  var m = /^([a-zA-Z][\w+.-]*):\/\/([^\/]*)(.*)$/.exec(base) || /^()([^\/]*)(.*)$/.exec(base);
+  return { base: base, query: q >= 0 ? u.slice(q + 1) : '', frag: frag, protocol: m[1], host: m[2], path: m[3] || '/' };
+};
+var __qlist = function () {
+  var q = __parts().query;
+  return q ? q.split('&').map(function (p) { var i = p.indexOf('='); return i < 0 ? { key: p, value: null } : { key: p.slice(0, i), value: p.slice(i + 1) }; }) : [];
+};
+var __setQuery = function (list) {
+  var p = __parts(), qs = list.map(function (x) { return x.value === null || x.value === undefined ? x.key : x.key + '=' + x.value; }).join('&');
+  __req.url = p.base + (qs ? '?' + qs : '') + p.frag;
+};
+var __query = {
+  all: function () { return __qlist(); },
+  get: function (k) { var x = __qlist().find(function (x) { return x.key === k; }); return x ? x.value : undefined; },
+  has: function (k) { return __qlist().some(function (x) { return x.key === k; }); },
+  toObject: function () { var o = {}; __qlist().forEach(function (x) { o[x.key] = x.value; }); return o; },
+  add: function (x) { __setQuery(__qlist().concat([{ key: String(x.key), value: x.value === undefined ? null : String(x.value) }])); },
+  upsert: function (x) {
+    var list = __qlist(), at = list.find(function (y) { return y.key === x.key; });
+    if (at) { at.value = x.value === undefined ? null : String(x.value); __setQuery(list); } else __query.add(x);
+  },
+  remove: function (k) { __setQuery(__qlist().filter(function (x) { return x.key !== k; })); },
+  toString: function () { return __parts().query; },
+};
+
+// Cookies an answer set, by name.
+var __cookies = function (headers) {
+  var o = {};
+  headers.forEach(function (h) {
+    if (__low(h[0]) !== 'set-cookie') return;
+    var pair = String(h[1]).split(';')[0], i = pair.indexOf('=');
+    if (i > 0) o[pair.slice(0, i).trim()] = pair.slice(i + 1).trim();
+  });
+  return { get: function (n) { return o[n]; }, has: function (n) { return n in o; }, toObject: function () { return o; } };
 };
 
 var __headers = {
@@ -128,15 +211,28 @@ var console = (function () {
 })();
 
 var pm = {
-  environment: __scope,
+  environment: Object.assign({ name: __in.environment || undefined }, __scope),
   collectionVariables: __scope,
   globals: __scope,
   variables: __scope,
-  info: { eventName: __res ? 'test' : 'prerequest' },
+  info: { eventName: __res ? 'test' : 'prerequest', requestName: __in.name },
   request: {
     get method() { return __req.method; },
     set method(m) { __req.method = String(m).toUpperCase(); },
-    get url() { return { toString: function () { return __req.url; } }; },
+    get url() {
+      var p = __parts();
+      return {
+        toString: function () { return __req.url; },
+        getQueryString: function () { return p.query; },
+        getPath: function () { return p.path; },
+        getPathWithQuery: function () { return p.path + (p.query ? '?' + p.query : ''); },
+        getHost: function () { return p.host; },
+        protocol: p.protocol,
+        host: p.host ? p.host.split('.') : [],
+        path: p.path.split('/').filter(function (s) { return s; }),
+        query: __query,
+      };
+    },
     set url(u) { __req.url = String(u); },
     headers: __headers,
     body: {
@@ -156,31 +252,58 @@ var pm = {
     }
   },
   expect: function (v) { return new __Assertion(v); },
-  sendRequest: function () { throw new Error('pm.sendRequest is not supported in Portix yet'); },
+  // Sends at once and calls back before it returns, so code after it sees the answer.
+  sendRequest: function (req, cb) {
+    var r = typeof req === 'string' ? { url: req } : req || {};
+    var hs = r.header || r.headers || [];
+    if (!Array.isArray(hs)) hs = Object.keys(hs).map(function (k) { return { key: k, value: hs[k] }; });
+    var b = r.body || {};
+    var body = b.mode === 'urlencoded'
+      ? (b.urlencoded || []).filter(function (p) { return !p.disabled; }).map(function (p) { return encodeURIComponent(p.key) + '=' + encodeURIComponent(p.value); }).join('&')
+      : typeof b === 'string' ? b : b.raw || '';
+    var out = JSON.parse(__send(JSON.stringify({
+      method: String(r.method || 'GET').toUpperCase(),
+      url: __scope.replaceIn(String(r.url)),
+      headers: hs.map(function (h) { return { key: String(h.key), value: __scope.replaceIn(String(h.value)), on: !h.disabled }; }),
+      body: __scope.replaceIn(body),
+    })));
+    var err = out.error === undefined ? null : new Error(out.error);
+    var res = err ? undefined : __response(out.ok, out.status);
+    if (cb) cb(err, res);
+    return res;
+  },
+  cookies: __cookies(__res ? __res.headers : []),
 };
 pm.test.skip = function () {};
 
 var responseBody = '', responseCode = {}, responseTime = 0, responseHeaders = {};
-if (__res) {
-  var __hdr = function (n) { var h = __res.headers.find(function (h) { return __low(h[0]) === __low(n); }); return h ? h[1] : undefined; };
-  var __fail = function (msg) { throw new Error(msg); };
+var __fail = function (msg) { throw new Error(msg); };
+// An answer as `pm.response` shows it, for this request's and for pm.sendRequest's.
+function __response(res, status) {
+  var __hdr = function (n) { var h = res.headers.find(function (h) { return __low(h[0]) === __low(n); }); return h ? h[1] : undefined; };
   var __json = function () {
-    try { return JSON.parse(__res.body); } catch (e) { throw new Error('The response body is not valid JSON'); }
+    try { return JSON.parse(res.body); } catch (e) { throw new Error('The response body is not valid JSON'); }
   };
-  var __ok = function () { if (__res.code < 200 || __res.code > 299) __fail('expected response to be ok but got status ' + __res.code); };
-  pm.response = {
-    code: __res.code,
-    status: __in.status,
-    responseTime: __res.millis,
-    responseSize: __res.body.length,
-    headers: { get: __hdr, has: function (n) { return __hdr(n) !== undefined; } },
-    text: function () { return __res.body; },
+  var __ok = function () { if (res.code < 200 || res.code > 299) __fail('expected response to be ok but got status ' + res.code); };
+  return {
+    code: res.code,
+    status: status,
+    responseTime: res.millis,
+    responseSize: res.body.length,
+    headers: {
+      get: __hdr,
+      has: function (n) { return __hdr(n) !== undefined; },
+      toObject: function () { var o = {}; res.headers.forEach(function (h) { o[h[0]] = h[1]; }); return o; },
+      all: function () { return res.headers.map(function (h) { return { key: h[0], value: h[1] }; }); },
+    },
+    cookies: __cookies(res.headers),
+    text: function () { return res.body; },
     json: __json,
     to: {
       have: {
         status: function (s) {
-          var ok = typeof s === 'number' ? __res.code === s : __in.status === s;
-          if (!ok) __fail('expected response to have status ' + __fmt(s) + ' but got ' + __res.code);
+          var ok = typeof s === 'number' ? res.code === s : status === s;
+          if (!ok) __fail('expected response to have status ' + __fmt(s) + ' but got ' + res.code);
         },
         header: function (n, v) {
           var h = __hdr(n);
@@ -202,6 +325,9 @@ if (__res) {
       },
     },
   };
+}
+if (__res) {
+  pm.response = __response(__res, __in.status);
   responseBody = new String(__res.body);
   responseBody.has = function (s) { return __res.body.indexOf(s) >= 0; };
   responseCode = { code: __res.code, name: __in.status, detail: __in.status };

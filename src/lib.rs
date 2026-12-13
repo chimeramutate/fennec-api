@@ -15,7 +15,7 @@ mod glue {
     use portix_extension::guest::{Guest, export_extension};
     use portix_extension::ui::{Direction, Field, Hover, Key, Node, Pair, Pick, Place, Row, Status, Style, Tab, TextSize, TextStyle, Token, TreeItem};
 
-    use crate::model::{self, Auth, BodyMode, Collection, Environment, Kind, Kv, Request};
+    use crate::model::{self, Auth, BodyMode, Collection, Environment, Folder, Kind, Kv, Request};
     use crate::{postman, script};
 
     /// The private file of each collection, in the order shown.
@@ -48,6 +48,8 @@ mod glue {
     enum Open {
         Request(usize, usize),
         Settings(usize),
+        /// A folder's scripts: collection, then its index in `folders`.
+        Folder(usize, usize),
         Environment(usize),
         /// A request from the tab strip's +, in no collection until it is saved.
         Draft(usize),
@@ -212,7 +214,7 @@ mod glue {
             // It hangs from the + toward the page, as Postman's does, so the list stays in view.
             add.push(bx(Style { padding_x: 4., padding_y: 4., absolute: true, top: Some(30.), left: Some(0.), width: Some(168.), float: true, background: Some(Token::SurfaceCard), border: Some(Token::Border), radius: 6., ..Style::default() }, items, None, ""));
         }
-        bx(Style { justify: Some(Place::End), gap: 2., padding_y: 4., ..row }, vec![bx(Style::default(), add, None, ""), icon_button("import", "download", "Import a Postman collection", Some(Pick::Text))], None, "")
+        bx(Style { justify: Some(Place::End), gap: 2., padding_y: 4., ..row }, vec![bx(Style::default(), add, None, ""), icon_button("import", "download", "Import a Postman collection or environment", Some(Pick::Text))], None, "")
     }
 
     thread_local! {
@@ -317,11 +319,29 @@ mod glue {
         answer
     }
 
-    /// Sends `r` between its scripts: the collection's then the request's
-    /// pre-request ones, the request, then the post-response ones. The
+    /// `pm.sendRequest`: through Portix, with a line in the console as a Send gets.
+    fn script_send(s: &script::Sent) -> Result<script::Got, String> {
+        let headers = s.headers.iter().filter(|h| h.on && !h.key.is_empty()).map(|h| http::Header { name: h.key.clone(), value: h.value.clone() }).collect();
+        let line = format!("{} {} (pm.sendRequest)", s.method, s.url);
+        match http::send(&http::Request { method: s.method.clone(), url: s.url.clone(), headers, body: s.body.clone() }) {
+            Ok(a) => {
+                let text = format!("{line} \u{b7} {} {} \u{b7} {} ms\n\nResponse body\n{}", a.status, model::reason(a.status), a.millis, a.body);
+                if a.status >= 400 { host::error(&text) } else { host::log(&text) }
+                Ok(script::Got { code: a.status, millis: a.millis, headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(), body: a.body })
+            }
+            Err(e) => {
+                host::error(&format!("{line} \u{b7} {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    /// Sends `r` between its scripts: the collection's, its folders', then
+    /// the request's pre-request ones, the request, then the post-response ones. The
     /// variables come back when the scripts changed them.
-    fn scripted_send(c: &Collection, r: &Request) -> (Result<Answer, String>, Option<Vec<Kv>>) {
-        let (c2, r2, pre) = match script::prepare(c, r) {
+    fn scripted_send(c: &Collection, r: &Request, environment: &str) -> (Result<Answer, String>, Option<Vec<Kv>>) {
+        let ctx = script::Ctx::new(&r.name, environment, script_send);
+        let (c2, r2, pre) = match script::prepare(c, r, &ctx) {
             Ok(x) => x,
             Err((e, logged)) => {
                 logged.iter().for_each(|l| host::log(l));
@@ -334,7 +354,7 @@ mod glue {
         let mut variables = c2.variables;
         if let Ok(a) = &mut answer {
             let got = script::Got { code: a.status, millis: a.millis, headers: a.headers.clone(), body: a.body.clone() };
-            let post = script::run(&[&c.post_script, &r.post_script], variables, pre.request, Some(got));
+            let post = script::run(&c.scripts(r, true), variables, pre.request, Some(got), &ctx);
             variables = post.variables;
             a.tests = post.tests;
             post.console.iter().for_each(|l| host::log(l));
@@ -356,7 +376,7 @@ mod glue {
         let at = match items.iter().position(|i| i.id == id) {
             Some(at) => at,
             None => {
-                items.push(TreeItem { id, label: name.clone(), open: true, menu: menu.to_vec(), drag: true, ..Default::default() });
+                items.push(TreeItem { id, label: name.clone(), open: true, opens: true, menu: menu.to_vec(), drag: true, ..Default::default() });
                 items.len() - 1
             }
         };
@@ -384,12 +404,17 @@ mod glue {
         c.requests.iter().filter(|r| r.folder.starts_with(path)).map(|r| Request { folder: r.folder[path.len()..].to_vec(), ..r.clone() }).collect()
     }
 
+    /// The scripts of folder `path` of `c` and the folders inside it, their paths made relative to it.
+    fn folders_in(c: &Collection, path: &[String]) -> Vec<Folder> {
+        c.folders.iter().filter(|f| f.path.starts_with(path)).map(|f| Folder { path: f.path[path.len()..].to_vec(), ..f.clone() }).collect()
+    }
+
     /// What Copy keeps for Paste.
     #[derive(Clone)]
     enum Clip {
         Request(Request),
-        /// A collection or folder: its name and its requests, with the folders inside it.
-        Folder(String, Vec<Request>),
+        /// A collection or folder: its name, its requests and its folders' scripts, with the folders inside it.
+        Folder(String, Vec<Request>, Vec<Folder>),
     }
 
     /// What a line in the tree stands for.
@@ -461,7 +486,7 @@ mod glue {
             let (c, ri) = match open {
                 Open::Request(ci, ri) => (&self.collections.get(ci)?.1, ri),
                 Open::Draft(i) => (&self.drafts, i),
-                Open::Settings(_) | Open::Environment(_) => return None,
+                Open::Settings(_) | Open::Folder(..) | Open::Environment(_) => return None,
             };
             Some((c, c.requests.get(ri)?))
         }
@@ -528,7 +553,7 @@ mod glue {
         /// The collection of the open tab.
         fn collection_index(&self) -> Option<usize> {
             match self.current()? {
-                Open::Request(ci, _) | Open::Settings(ci) => Some(ci),
+                Open::Request(ci, _) | Open::Settings(ci) | Open::Folder(ci, _) => Some(ci),
                 Open::Draft(_) | Open::Environment(_) => None,
             }
         }
@@ -561,13 +586,15 @@ mod glue {
         }
 
         /// `requests` in a new folder `name` inside folder `at` of collection `ci`; a name already there gets " copy" added.
-        fn paste(&mut self, ci: usize, at: Vec<String>, name: String, requests: Vec<Request>) {
+        fn paste(&mut self, ci: usize, at: Vec<String>, name: String, requests: Vec<Request>, folders: Vec<Folder>) {
             let c = &mut self.collections[ci].1;
             let name = free_name(c, &at, name);
+            let under = |p: Vec<String>| at.iter().cloned().chain([name.clone()]).chain(p).collect();
             for mut r in requests {
-                r.folder = at.iter().cloned().chain([name.clone()]).chain(r.folder).collect();
+                r.folder = under(r.folder);
                 c.requests.push(r);
             }
+            c.folders.extend(folders.into_iter().map(|f| Folder { path: under(f.path), ..f }));
             self.save(ci);
         }
 
@@ -597,18 +624,25 @@ mod glue {
                 Some(Item::Folder(ci, path)) if ci == tci => {
                     let c = &mut self.collections[ci].1;
                     let name = free_name(c, &at, path[path.len() - 1].clone());
+                    let moved = |p: &[String]| at.iter().cloned().chain([name.clone()]).chain(p[path.len()..].iter().cloned()).collect();
                     for r in c.requests.iter_mut().filter(|r| r.folder.starts_with(&path)) {
-                        r.folder = at.iter().cloned().chain([name.clone()]).chain(r.folder[path.len()..].iter().cloned()).collect();
+                        r.folder = moved(&r.folder);
+                    }
+                    for f in c.folders.iter_mut().filter(|f| f.path.starts_with(&path)) {
+                        f.path = moved(&f.path);
                     }
                     self.save(ci);
                 }
                 Some(Item::Folder(ci, path)) => {
-                    let requests = inside(&self.collections[ci].1, &path);
+                    let (requests, folders) = (inside(&self.collections[ci].1, &path), folders_in(&self.collections[ci].1, &path));
+                    // Its folders' tabs go: the indices of the rest change.
+                    self.collections[ci].1.folders.retain(|f| !f.path.starts_with(&path));
+                    self.forget(|o| matches!(o, Open::Folder(c, _) if c == ci), |o| o);
                     let gone: Vec<usize> = (0..self.collections[ci].1.requests.len()).filter(|ri| self.collections[ci].1.requests[*ri].folder.starts_with(&path)).collect();
                     for ri in gone.into_iter().rev() {
                         self.delete_request(ci, ri);
                     }
-                    self.paste(tci, at, path[path.len() - 1].clone(), requests);
+                    self.paste(tci, at, path[path.len() - 1].clone(), requests, folders);
                 }
                 _ => return,
             }
@@ -631,6 +665,18 @@ mod glue {
         }
 
         fn import(&mut self, text: &str) {
+            if let Some(mut e) = postman::environment(text) {
+                // The one in use is picked by name, so names stay apart.
+                while self.environments.iter().any(|x| x.name == e.name) {
+                    e.name += " copy";
+                }
+                self.notice = Some((format!("Imported environment {} with {} variable{}.", e.name, e.variables.len(), if e.variables.len() == 1 { "" } else { "s" }), false));
+                self.environments.push(e);
+                self.folded[1] = false;
+                self.save_envs();
+                self.open(Open::Environment(self.environments.len() - 1));
+                return;
+            }
             match postman::import(text) {
                 Ok((c, left_out)) => {
                     let (name, count) = (c.name.clone(), c.requests.len());
@@ -650,9 +696,10 @@ mod glue {
             let Some(open) = self.current() else { return };
             let Some((c, r)) = self.request(open) else { return };
             // Without scripts, a request goes as it always has.
-            let scripted = [&c.pre_script, &c.post_script, &r.pre_script, &r.post_script].iter().any(|s| !s.trim().is_empty());
+            let scripted = c.scripts(r, false).into_iter().chain(c.scripts(r, true)).any(|s| !s.trim().is_empty());
             let c = c.resolved(self.env());
-            let (answer, variables) = if scripted { scripted_send(&c, r) } else { (fetch(&c, r), None) };
+            let env = self.env().map(|e| e.name.clone()).unwrap_or_default();
+            let (answer, variables) = if scripted { scripted_send(&c, r, &env) } else { (fetch(&c, r), None) };
             if let Some(v) = variables {
                 let name = self.environment.clone();
                 let env = self.environments.iter_mut().find(|e| e.name == name);
@@ -696,10 +743,11 @@ mod glue {
             let (file, c) = self.collections.remove(ci);
             let _ = files::remove(&file);
             self.forget(
-                |o| matches!(o, Open::Request(c, _) | Open::Settings(c) if c == ci),
+                |o| matches!(o, Open::Request(c, _) | Open::Settings(c) | Open::Folder(c, _) if c == ci),
                 |o| match o {
                     Open::Request(c, r) if c > ci => Open::Request(c - 1, r),
                     Open::Settings(c) if c > ci => Open::Settings(c - 1),
+                    Open::Folder(c, f) if c > ci => Open::Folder(c - 1, f),
                     o => o,
                 },
             );
@@ -737,6 +785,7 @@ mod glue {
                 let selected = self.current().map(|o| match o {
                     Open::Request(ci, ri) => format!("{ci}/{ri}"),
                     Open::Settings(ci) => format!("c{ci}"),
+                    Open::Folder(ci, fi) => self.collections.get(ci).and_then(|(_, c)| c.folders.get(fi)).map_or(String::new(), |f| format!("{ci}/f/{}", f.path.join("/"))),
                     Open::Draft(_) | Open::Environment(_) => String::new(),
                 });
                 side.push(Node::Tree { id: "tree".into(), items, selected });
@@ -774,6 +823,7 @@ mod glue {
                             (Open::Draft(_), Some((_, r))) if *r != Request::new(&r.name) => format!("{}  {}  \u{2022}", tag(r).0, r.name),
                             (_, Some((_, r))) => format!("{}  {}", tag(r).0, r.name),
                             (Open::Settings(ci), _) => self.collections.get(*ci).map_or(String::new(), |(_, c)| c.name.clone()),
+                            (Open::Folder(ci, fi), _) => self.collections.get(*ci).and_then(|(_, c)| c.folders.get(*fi)).and_then(|f| f.path.last()).cloned().unwrap_or_default(),
                             (Open::Environment(i), _) => self.environments.get(*i).map_or(String::new(), |e| e.name.clone()),
                             _ => String::new(),
                         },
@@ -783,6 +833,11 @@ mod glue {
             }
             match self.current() {
                 Some(Open::Settings(ci)) if ci < self.collections.len() => self.settings_page(&mut main, &self.collections[ci].1),
+                Some(Open::Folder(ci, fi)) if self.collections.get(ci).is_some_and(|(_, c)| fi < c.folders.len()) => {
+                    let f = &self.collections[ci].1.folders[fi];
+                    main.push(Node::text("Runs on every request in this folder, after the collection's script and before the request's own.", TextStyle::Muted));
+                    script_editor(&mut main, self.script_phase, "folder-", &f.pre_script, &f.post_script);
+                }
                 Some(Open::Environment(i)) if i < self.environments.len() => {
                     let e = &self.environments[i];
                     main.push(live("env", vec![field("name", "Name", &e.name)]));
@@ -925,6 +980,9 @@ mod glue {
             if let Some(e) = self.env() {
                 main.push(Node::Variables { values: shown(&e.variables), scope: e.name.clone(), change: Some("variable".into()) });
             }
+            // `{{$guid}}` and the like: what each gives, under its own badge.
+            let generated = model::DYNAMIC.iter().map(|(k, v)| Pair { key: (*k).into(), value: format!("{v}, new on each send"), on: true }).collect();
+            main.push(Node::Variables { values: generated, scope: "Generated".into(), change: None });
             // The address bar: method, url, Send. The tab names the request; Rename edits it.
             let method = if r.kind == Kind::Graphql {
                 Node::text("POST", TextStyle::Mono)
@@ -1032,6 +1090,7 @@ mod glue {
                 // The status in a pill coloured by its class, the time and size quieter beside it.
                 Some(Ok(a)) => {
                     let tone = match a.status {
+                        100..=199 => Token::Muted,
                         200..=299 => Token::Accent,
                         300..=399 => Token::Amber,
                         _ => Token::Danger,
@@ -1210,7 +1269,15 @@ mod glue {
                 "tree" => match self.item(value) {
                     Some(Item::Collection(ci)) => self.open(Open::Settings(ci)),
                     Some(Item::Request(ci, ri)) => self.open(Open::Request(ci, ri)),
-                    _ => {}
+                    Some(Item::Folder(ci, path)) => {
+                        let c = &mut self.collections[ci].1;
+                        let fi = c.folders.iter().position(|f| f.path == path).unwrap_or_else(|| {
+                            c.folders.push(Folder { path, ..Folder::default() });
+                            c.folders.len() - 1
+                        });
+                        self.open(Open::Folder(ci, fi));
+                    }
+                    None => {}
                 },
                 "open" => {
                     if let Some(i) = value.parse::<usize>().ok().filter(|i| *i < self.tabs.len()) {
@@ -1273,6 +1340,12 @@ mod glue {
                 "pre-script" => self.edit(|r| r.pre_script = text("script")),
                 "post-script" => self.edit(|r| r.post_script = text("script")),
                 "collection-pre-script" => self.edit_collection(|c| c.pre_script = text("script")),
+                "folder-pre-script" | "folder-post-script" => {
+                    let Some(Open::Folder(ci, fi)) = self.current() else { return };
+                    let Some(f) = self.collections.get_mut(ci).and_then(|(_, c)| c.folders.get_mut(fi)) else { return };
+                    *(if id == "folder-pre-script" { &mut f.pre_script } else { &mut f.post_script }) = text("script");
+                    self.save(ci);
+                }
                 "collection-post-script" => self.edit_collection(|c| c.post_script = text("script")),
                 "tree-menu" => {
                     let id = form["item"].as_str().unwrap_or_default();
@@ -1289,8 +1362,8 @@ mod glue {
                             self.open(Open::Settings(at));
                         }
                         (Some(Item::Folder(ci, path)), "Duplicate") => {
-                            let (requests, name) = (inside(&self.collections[ci].1, &path), format!("{} copy", path[path.len() - 1]));
-                            self.paste(ci, path[..path.len() - 1].to_vec(), name, requests);
+                            let (requests, folders, name) = (inside(&self.collections[ci].1, &path), folders_in(&self.collections[ci].1, &path), format!("{} copy", path[path.len() - 1]));
+                            self.paste(ci, path[..path.len() - 1].to_vec(), name, requests, folders);
                         }
                         (Some(Item::Request(ci, ri)), "Duplicate") => {
                             let c = &mut self.collections[ci].1;
@@ -1306,15 +1379,21 @@ mod glue {
                             self.open(Open::Request(ci, ri + 1));
                         }
                         (Some(Item::Request(ci, ri)), "Copy") => self.clip = Some(Clip::Request(self.collections[ci].1.requests[ri].clone())),
-                        (Some(Item::Collection(ci)), "Copy") => self.clip = Some(Clip::Folder(self.collections[ci].1.name.clone(), self.collections[ci].1.requests.clone())),
-                        (Some(Item::Folder(ci, path)), "Copy") => self.clip = Some(Clip::Folder(path[path.len() - 1].clone(), inside(&self.collections[ci].1, &path))),
+                        (Some(Item::Collection(ci)), "Copy") => {
+                            // Pasted it is a folder, so the collection's scripts become that folder's.
+                            let c = &self.collections[ci].1;
+                            let own = Folder { path: vec![], pre_script: c.pre_script.clone(), post_script: c.post_script.clone() };
+                            let folders = c.folders.iter().cloned().chain((!own.pre_script.is_empty() || !own.post_script.is_empty()).then_some(own)).collect();
+                            self.clip = Some(Clip::Folder(c.name.clone(), c.requests.clone(), folders));
+                        }
+                        (Some(Item::Folder(ci, path)), "Copy") => self.clip = Some(Clip::Folder(path[path.len() - 1].clone(), inside(&self.collections[ci].1, &path), folders_in(&self.collections[ci].1, &path))),
                         (Some(Item::Collection(ci) | Item::Folder(ci, _)), "Paste") => {
                             let at = match self.item(id) {
                                 Some(Item::Folder(_, path)) => path,
                                 _ => Vec::new(),
                             };
                             match self.clip.clone() {
-                                Some(Clip::Folder(name, requests)) => self.paste(ci, at, name, requests),
+                                Some(Clip::Folder(name, requests, folders)) => self.paste(ci, at, name, requests, folders),
                                 Some(Clip::Request(mut r)) => {
                                     r.folder = at;
                                     self.collections[ci].1.requests.push(r);

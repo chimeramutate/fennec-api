@@ -18,6 +18,19 @@ pub struct Collection {
     pub pre_script: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub post_script: String,
+    /// Scripts of the folders that have them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<Folder>,
+}
+
+/// A folder's scripts. A folder itself is only the path its requests share.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Folder {
+    pub path: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pre_script: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub post_script: String,
 }
 
 /// A set of variables such as Dev or Prod, kept apart from the collections:
@@ -30,6 +43,14 @@ pub struct Environment {
 }
 
 impl Collection {
+    /// The scripts `r` runs, in Postman's order: the collection's, its
+    /// folders' from the outermost in, then its own.
+    pub fn scripts<'a>(&'a self, r: &'a Request, post: bool) -> Vec<&'a str> {
+        let pick = |pre: &'a String, post_s: &'a String| if post { post_s.as_str() } else { pre.as_str() };
+        let folders = (1..=r.folder.len()).filter_map(|n| self.folders.iter().find(|f| f.path == r.folder[..n]));
+        std::iter::once(pick(&self.pre_script, &self.post_script)).chain(folders.map(|f| pick(&f.pre_script, &f.post_script))).chain([pick(&r.pre_script, &r.post_script)]).collect()
+    }
+
     /// As a request sees it: `env`'s variables over the collection's.
     pub fn resolved(&self, env: Option<&Environment>) -> Collection {
         let mut c = self.clone();
@@ -318,7 +339,10 @@ pub fn fill(text: &str, variables: &[(String, String)]) -> String {
         out.push_str(&rest[..open]);
         match variables.iter().find(|(k, _)| k == key) {
             Some((_, value)) => out.push_str(value),
-            None => out.push_str(&rest[open..open + 4 + close]),
+            None => match dynamic(key) {
+                Some(value) => out.push_str(&value),
+                None => out.push_str(&rest[open..open + 4 + close]),
+            },
         }
         rest = &rest[open + 4 + close..];
     }
@@ -333,12 +357,55 @@ pub fn unknown(text: &str, variables: &[(String, String)]) -> Vec<String> {
     while let Some(open) = rest.find("{{") {
         let Some(close) = rest[open + 2..].find("}}") else { break };
         let key = rest[open + 2..open + 2 + close].trim().to_owned();
-        if !variables.iter().any(|(k, _)| *k == key) && !found.contains(&key) {
+        if !variables.iter().any(|(k, _)| *k == key) && DYNAMIC.iter().all(|(k, _)| *k != key) && !found.contains(&key) {
             found.push(key);
         }
         rest = &rest[open + 4 + close..];
     }
     found
+}
+
+/// Postman's dynamic variables, each a new value whenever it is filled in, and what it gives.
+pub const DYNAMIC: [(&str, &str); 5] = [
+    ("$guid", "A new UUID v4"),
+    ("$randomUUID", "A new UUID v4"),
+    ("$timestamp", "The Unix time in seconds"),
+    ("$isoTimestamp", "The time now in ISO 8601, UTC"),
+    ("$randomInt", "A whole number from 0 to 1000"),
+];
+
+pub fn dynamic(name: &str) -> Option<String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let mut bytes = [0u8; 16];
+    let _ = getrandom::getrandom(&mut bytes);
+    Some(match name {
+        "$guid" | "$randomUUID" => {
+            bytes[6] = (bytes[6] & 0x0f) | 0x40;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            let h: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+        }
+        "$timestamp" => now.as_secs().to_string(),
+        "$isoTimestamp" => iso(now),
+        "$randomInt" => (u16::from_le_bytes([bytes[0], bytes[1]]) % 1001).to_string(),
+        _ => return None,
+    })
+}
+
+/// `2026-12-13T08:05:09.123Z` for a time since 1970.
+fn iso(t: std::time::Duration) -> String {
+    let (days, secs) = ((t.as_secs() / 86_400) as i64, t.as_secs() % 86_400);
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", secs / 3600, secs / 60 % 60, secs % 60, t.subsec_millis())
 }
 
 /// Percent-encoding for a form body.
@@ -379,29 +446,71 @@ pub fn size(bytes: usize) -> String {
     }
 }
 
-/// What a status code means, for the common ones.
+/// What a status code means: the standard codes (RFC 9110 and the IANA registry).
 pub fn reason(status: u16) -> &'static str {
     match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        102 => "Processing",
+        103 => "Early Hints",
         200 => "OK",
         201 => "Created",
         202 => "Accepted",
+        203 => "Non-Authoritative Information",
         204 => "No Content",
+        205 => "Reset Content",
+        206 => "Partial Content",
+        207 => "Multi-Status",
+        208 => "Already Reported",
+        226 => "IM Used",
+        300 => "Multiple Choices",
         301 => "Moved Permanently",
         302 => "Found",
+        303 => "See Other",
         304 => "Not Modified",
+        305 => "Use Proxy",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
         401 => "Unauthorized",
+        402 => "Payment Required",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
         409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Content Too Large",
+        414 => "URI Too Long",
         415 => "Unsupported Media Type",
-        422 => "Unprocessable Entity",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        418 => "I'm a teapot",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Content",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
         429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        506 => "Variant Also Negotiates",
+        507 => "Insufficient Storage",
+        508 => "Loop Detected",
+        510 => "Not Extended",
+        511 => "Network Authentication Required",
         _ => "",
     }
 }
@@ -479,6 +588,21 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_variables_fill_in_fresh_and_are_never_missing() {
+        assert_eq!(iso(std::time::Duration::from_millis(1_765_613_109_123)), "2025-12-13T08:05:09.123Z");
+        assert_eq!(iso(std::time::Duration::ZERO), "1970-01-01T00:00:00.000Z");
+        let (a, b) = (dynamic("$guid").unwrap(), dynamic("$guid").unwrap());
+        assert!(a != b && a.len() == 36 && a.as_bytes()[14] == b'4', "{a}");
+        assert!(dynamic("$randomInt").unwrap().parse::<u16>().unwrap() <= 1000);
+        assert_eq!(dynamic("$nope"), None);
+        let text = "{{$timestamp}} {{ $guid }} {{x}}";
+        assert_eq!(unknown(text, &[]), vec!["x".to_owned()]);
+        let filled = fill(text, &[]);
+        assert!(filled.split(' ').next().unwrap().parse::<u64>().unwrap() > 1_700_000_000, "{filled}");
+        assert!(filled.ends_with("{{x}}"));
+    }
+
+    #[test]
     fn params_follow_the_url_and_off_ones_stay_aside() {
         let mut r = Request { url: "{{base}}/users?page=1&q=ann#top".into(), ..Request::new("r") };
         assert_eq!(r.params(), vec![Kv::new("page", "1"), Kv::new("q", "ann")]);
@@ -525,5 +649,14 @@ mod tests {
         assert_eq!(base64(b"user:pass"), "dXNlcjpwYXNz");
         assert_eq!(base64(b"ab"), "YWI=");
         assert_eq!(base64(b"a"), "YQ==");
+    }
+
+    #[test]
+    fn scripts_run_collection_then_folders_outermost_first_then_the_request() {
+        let folder = |path: &[&str], pre: &str| Folder { path: path.iter().map(|p| p.to_string()).collect(), pre_script: pre.into(), post_script: format!("{pre}!") };
+        let c = Collection { pre_script: "c".into(), post_script: "c!".into(), folders: vec![folder(&["A", "B"], "b"), folder(&["A"], "a"), folder(&["X"], "x")], ..Default::default() };
+        let r = Request { folder: vec!["A".into(), "B".into()], pre_script: "r".into(), post_script: "r!".into(), ..Request::new("r") };
+        assert_eq!(c.scripts(&r, false), ["c", "a", "b", "r"]);
+        assert_eq!(c.scripts(&r, true), ["c!", "a!", "b!", "r!"]);
     }
 }
