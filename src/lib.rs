@@ -16,7 +16,7 @@ pub mod snippet;
 mod glue {
     use std::cell::RefCell;
 
-    use portix_extension::guest::portix::extension::{files, host, http, storage};
+    use portix_extension::guest::portix::extension::{files, host, http, secrets, storage};
     use portix_extension::guest::{Guest, export_extension};
     use portix_extension::ui::{Direction, Field, Hover, Key, Node, Pair, Pick, Place, Row, Status, Style, Tab, TextSize, TextStyle, Token, TreeItem};
 
@@ -138,6 +138,8 @@ mod glue {
         jar: Vec<cookies::Cookie>,
         /// The sidebar's search: requests by name or URL, folders, collections and environments by name.
         find: String,
+        /// The secret variables' values as last put in the keychain, by key.
+        kept: Vec<(String, String)>,
     }
 
     /// Unix seconds.
@@ -244,7 +246,8 @@ mod glue {
     /// Share: the collection as a file for Postman or another client, with
     /// what it holds and what it gives away.
     fn share_dialog(c: &Collection, format: &str) -> Node {
-        let (name, content) = export::file(c, format);
+        // Secret values stay in the keychain.
+        let (name, content) = export::file(&c.stored(), format);
         let about = export::FORMATS.iter().find(|f| f.0 == format).map_or("", |f| f.2);
         let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
         let mut folders: Vec<&[String]> = c.requests.iter().flat_map(|r| (1..=r.folder.len()).map(|n| &r.folder[..n])).collect();
@@ -281,7 +284,7 @@ mod glue {
             file,
         ];
         // OpenAPI carries no values of auth or variables but a server's default.
-        if c.has_credentials() && format != "OpenAPI" {
+        if c.stored().has_credentials() && format != "OpenAPI" {
             let note = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., padding_x: 10., padding_y: 8., radius: 6., border: Some(Token::Border), text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() };
             body.push(bx(note, vec![Node::Icon { name: "lock".into(), color: Some(Token::Amber), size: Some(14.) }, bx(Style { grow: true, ..Style::default() }, vec![label_node("Tokens, passwords and variable values go in as they are.")], None, "")], None, ""));
         }
@@ -420,12 +423,19 @@ mod glue {
             history: Vec::new(),
             jar: Vec::new(),
             find: String::new(),
+            kept: Vec::new(),
         });
     }
 
     fn pairs(id: &str, rows: &[Kv], key_label: &str) -> Node {
-        let rows = rows.iter().map(|r| Pair { key: r.key.clone(), value: r.value.clone(), on: r.on }).collect();
+        let rows = rows.iter().map(|r| Pair { key: r.key.clone(), value: r.value.clone(), on: r.on, secret: None }).collect();
         Node::Pairs { id: id.into(), rows, key_label: key_label.into(), value_label: "Value".into() }
+    }
+
+    /// Variables, each with a lock that keeps its value in the keychain.
+    fn variable_pairs(id: &str, rows: &[Kv]) -> Node {
+        let rows = rows.iter().map(|r| Pair { key: r.key.clone(), value: r.value.clone(), on: r.on, secret: Some(r.secret) }).collect();
+        Node::Pairs { id: id.into(), rows, key_label: "Variable".into(), value_label: "Value".into() }
     }
 
     /// Files that came in by path, from a cURL command or a Postman file:
@@ -777,26 +787,69 @@ mod glue {
                     Some((n, serde_json::from_str(&text).ok()?))
                 })
                 .collect();
+            // Secret values come from the keychain; the files hold their names only.
+            let get = |scope: String, vars: &mut Vec<Kv>| {
+                for v in vars.iter_mut().filter(|v| v.secret) {
+                    v.value = secrets::get(&format!("{scope}/{}", v.key)).ok().flatten().unwrap_or_default();
+                }
+            };
+            for (n, c) in &mut self.collections {
+                get(format!("c/{n}"), &mut c.variables);
+            }
+            for e in &mut self.environments {
+                get(format!("e/{}", e.name), &mut e.variables);
+            }
+            self.kept = self.secret_vars();
             if let Some(ci) = self.collections.iter().position(|(_, c)| !c.requests.is_empty()) {
                 self.open(Open::Request(ci, 0));
+            }
+        }
+
+        /// Every secret variable by its keychain key, `c/<collection file>/<name>`
+        /// or `e/<environment>/<name>`, with its value.
+        fn secret_vars(&self) -> Vec<(String, String)> {
+            let of = |scope: String, vars: &[Kv]| vars.iter().filter(|v| v.secret && !v.key.is_empty()).map(|v| (format!("{scope}/{}", v.key), v.value.clone())).collect::<Vec<_>>();
+            let collections = self.collections.iter().flat_map(|(n, c)| of(format!("c/{n}"), &c.variables));
+            collections.chain(self.environments.iter().flat_map(|e| of(format!("e/{}", e.name), &e.variables))).collect()
+        }
+
+        /// Puts the secret values that changed in the keychain, and takes out
+        /// the ones no variable holds any more.
+        fn sync_secrets(&mut self) {
+            let now = self.secret_vars();
+            let mut failed = None;
+            for (k, v) in now.iter().filter(|kv| !self.kept.contains(kv)) {
+                if let Err(e) = secrets::set(k, v) {
+                    failed = Some(e);
+                }
+            }
+            for k in secrets::keys().into_iter().filter(|k| !now.iter().any(|(n, _)| n == k)) {
+                let _ = secrets::remove(&k);
+            }
+            self.kept = now;
+            if let Some(e) = failed {
+                self.notice = Some((format!("Could not keep a secret in the keychain: {e}"), true));
             }
         }
 
         /// Writes collection `ci` and the list; a failure is said.
         fn save(&mut self, ci: usize) {
             let Some((name, c)) = self.collections.get(ci) else { return };
-            let wrote = files::write(name, &serde_json::to_string(c).unwrap_or_default()).and_then(|_| self.save_list());
+            let wrote = files::write(name, &serde_json::to_string(&c.stored()).unwrap_or_default()).and_then(|_| self.save_list());
             if let Err(e) = wrote {
                 self.notice = Some((format!("Could not save: {e}"), true));
             }
+            self.sync_secrets();
         }
 
         /// Writes the environments and which is in use; a failure is said.
         fn save_envs(&mut self) {
-            let wrote = files::write(ENVS, &serde_json::to_string(&self.environments).unwrap_or_default()).and_then(|_| storage::set(ENV, &self.environment));
+            let stored: Vec<Environment> = self.environments.iter().map(|e| Environment { name: e.name.clone(), variables: model::bare(&e.variables) }).collect();
+            let wrote = files::write(ENVS, &serde_json::to_string(&stored).unwrap_or_default()).and_then(|_| storage::set(ENV, &self.environment));
             if let Err(e) = wrote {
                 self.notice = Some((format!("Could not save: {e}"), true));
             }
+            self.sync_secrets();
         }
 
         /// Writes the history and the cookie jar; a failure is said.
@@ -1109,7 +1162,8 @@ mod glue {
                     k.auth = c.auth.clone();
                 }
                 let env = self.env().map(|e| e.variables.as_slice()).unwrap_or_default();
-                let own: Vec<Kv> = c.variables.iter().filter(|v| !env.iter().any(|e| e.on && e.key == v.key)).cloned().collect();
+                // A secret's value is not written into the history.
+                let own: Vec<Kv> = c.variables.iter().filter(|v| !v.secret && !env.iter().any(|e| e.on && e.key == v.key)).cloned().collect();
                 Request { examples: Vec::new(), folder: Vec::new(), pre_script: String::new(), post_script: String::new(), ..k.filled(&own) }
             };
             // Without scripts, a request goes as it always has.
@@ -1333,7 +1387,7 @@ mod glue {
                     let e = &self.environments[i];
                     main.push(live("env", vec![field("name", "Name", &e.name)]));
                     main.push(Node::text("Pick it at the right of the tabs: its variables go over the collection's.", TextStyle::Muted));
-                    main.push(pairs("env-vars", &e.variables, "Variable"));
+                    main.push(variable_pairs("env-vars", &e.variables));
                     main.push(Node::row(vec![Node::Button { id: "env-drop-ask".into(), label: "Delete environment".into(), primary: false }]));
                 }
                 Some(open) if self.request(open).is_some() => {
@@ -1480,13 +1534,14 @@ mod glue {
 
         fn request_page(&self, main: &mut Vec<Node>, c: &Collection, r: &Request, answer: Option<&Result<Answer, String>>) {
             // `{{name}}` in the fields below shows in colour, its value on hover.
-            let shown = |vars: &[Kv]| vars.iter().map(|v| Pair { key: v.key.clone(), value: v.value.clone(), on: v.on }).collect();
+            // A secret's value is not shown where the pointer happens to rest.
+            let shown = |vars: &[Kv]| vars.iter().map(|v| Pair { key: v.key.clone(), value: if v.secret { "\u{2022}".repeat(8) } else { v.value.clone() }, on: v.on, secret: None }).collect();
             main.push(Node::Variables { values: shown(&c.variables), scope: "Collection".into(), change: Some("variable".into()) });
             if let Some(e) = self.env() {
                 main.push(Node::Variables { values: shown(&e.variables), scope: e.name.clone(), change: Some("variable".into()) });
             }
             // `{{$guid}}` and the like: what each gives, under its own badge.
-            let generated = model::DYNAMIC.iter().map(|(k, v)| Pair { key: (*k).into(), value: format!("{v}, new on each send"), on: true }).collect();
+            let generated = model::DYNAMIC.iter().map(|(k, v)| Pair { key: (*k).into(), value: format!("{v}, new on each send"), on: true, secret: None }).collect();
             main.push(Node::Variables { values: generated, scope: "Generated".into(), change: None });
             // The address bar: method, url, Send. The tab names the request; Rename edits it.
             let method = if r.kind == Kind::Graphql {
@@ -1839,7 +1894,7 @@ mod glue {
                     main.push(Node::row(vec![Node::Select { id: "collection-auth".into(), label: "Type".into(), options: auths, selected: Some(c.auth.label().into()) }]));
                     auth_fields(main, "collection-auth-edit", &c.auth);
                 }
-                "variables" => main.push(pairs("collection-variables", &c.variables, "Variable")),
+                "variables" => main.push(variable_pairs("collection-variables", &c.variables)),
                 "scripts" => {
                     main.push(Node::text("Runs on every request in this collection, before the request's own script.", TextStyle::Muted));
                     script_editor(main, self.script_phase, "collection-", &c.pre_script, &c.post_script);
@@ -1848,13 +1903,13 @@ mod glue {
                     main.push(live("collection", vec![field("name", "Name", &c.name)]));
                     let n = c.requests.len();
                     main.push(Node::text(format!("{n} request{}", if n == 1 { "" } else { "s" }), TextStyle::Muted));
-                    if c.has_credentials() {
+                    if c.stored().has_credentials() {
                         // A quiet note by the button it is about, not an alarm.
                         let note = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., padding_x: 10., padding_y: 8., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceCard), text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() };
                         main.push(bx(note, vec![Node::Icon { name: "lock".into(), color: Some(Token::Amber), size: Some(14.) }, label_node("The export carries this collection's tokens, passwords and variable values as they are. Share the file with care.")], None, ""));
                     }
                     main.push(Node::row(vec![
-                        Node::Save { id: "export".into(), label: "Export to Postman…".into(), name: postman::file_name(c), content: postman::export(c) },
+                        Node::Save { id: "export".into(), label: "Export to Postman…".into(), name: postman::file_name(c), content: postman::export(&c.stored()) },
                         Node::Button { id: "drop-ask".into(), label: "Delete collection".into(), primary: false },
                     ]));
                 }
