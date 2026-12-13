@@ -132,8 +132,23 @@ fn request(name: String, folder: &[String], r: &Value, left_out: &mut Vec<String
                 v => serde_json::to_string_pretty(v).unwrap_or_default(),
             };
         }
-        Some("formdata") => left_out.push("form-data bodies".into()),
-        Some("file") => left_out.push("file bodies".into()),
+        // Files keep their paths; Portix asks for each to be chosen again before it sends it.
+        Some("formdata") => {
+            req.body_mode = BodyMode::Multipart;
+            for p in list(body, "formdata") {
+                let Some(mut field) = kv(p, "key") else { continue };
+                if str_of(p, "type") == Some("file") {
+                    field.value = src(&p["src"]);
+                    req.files.push(field);
+                } else {
+                    req.form_data.push(field);
+                }
+            }
+        }
+        Some("file") => {
+            req.body_mode = BodyMode::File;
+            req.file = src(&body["file"]["src"]);
+        }
         _ => {}
     }
     req
@@ -215,6 +230,22 @@ pub fn export(c: &Collection) -> String {
                 request["body"] = json!({ "mode": "raw", "raw": r.body, "options": { "raw": { "language": language } } });
             }
             BodyMode::Form => request["body"] = json!({ "mode": "urlencoded", "urlencoded": r.form.iter().map(kv_json).collect::<Vec<_>>() }),
+            BodyMode::Multipart => {
+                let file = |p: &Kv| {
+                    let mut v = json!({ "key": p.key, "type": "file", "src": p.value });
+                    if !p.on {
+                        v["disabled"] = true.into();
+                    }
+                    v
+                };
+                let text = |p: &Kv| {
+                    let mut v = kv_json(p);
+                    v["type"] = "text".into();
+                    v
+                };
+                request["body"] = json!({ "mode": "formdata", "formdata": r.form_data.iter().map(text).chain(r.files.iter().map(file)).collect::<Vec<_>>() });
+            }
+            BodyMode::File => request["body"] = json!({ "mode": "file", "file": { "src": r.file } }),
         }
         let mut item = json!({ "name": r.name, "request": request });
         if !r.examples.is_empty() {
@@ -285,6 +316,14 @@ fn kv(v: &Value, key: &str) -> Option<Kv> {
     Some(Kv { key: str_of(v, key)?.to_owned(), value: text_of(&v["value"]), on: !v["disabled"].as_bool().unwrap_or(false) })
 }
 
+/// A file's path as Postman keeps it: a string, or a list whose first is used.
+fn src(v: &Value) -> String {
+    match v {
+        Value::Array(a) => a.first().and_then(Value::as_str).unwrap_or_default().to_owned(),
+        v => v.as_str().unwrap_or_default().to_owned(),
+    }
+}
+
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
@@ -310,7 +349,7 @@ mod tests {
     fn a_raw_body_keeps_its_language() {
         let r = Request { method: "POST".into(), body_mode: BodyMode::Xml, body: "<a/>".into(), ..Request::new("x") };
         let (back, _) = import(&export(&Collection { name: "c".into(), requests: vec![r], ..Default::default() })).unwrap();
-        assert_eq!((back.requests[0].body_mode, back.requests[0].wire(&back).unwrap().1.iter().any(|(k, v)| k == "Content-Type" && v == "application/xml")), (BodyMode::Xml, true));
+        assert_eq!((back.requests[0].body_mode, back.requests[0].wire(&back).unwrap().headers.iter().any(|(k, v)| k == "Content-Type" && v == "application/xml")), (BodyMode::Xml, true));
     }
 
     const FILE: &str = r#"{
@@ -326,7 +365,7 @@ mod tests {
           ] }
         ] },
         { "name": "Login", "request": { "method": "POST", "auth": { "type": "noauth" }, "body": { "mode": "urlencoded", "urlencoded": [{ "key": "user", "value": "a b" }] }, "url": { "protocol": "https", "host": ["api", "shop", "test"], "path": ["login"] } } },
-        { "name": "Upload", "request": { "method": "POST", "auth": { "type": "oauth2" }, "body": { "mode": "formdata", "formdata": [] }, "url": "{{base}}/files" } }
+        { "name": "Upload", "request": { "method": "POST", "auth": { "type": "oauth2" }, "body": { "mode": "formdata", "formdata": [{ "key": "note", "value": "hi", "type": "text" }, { "key": "doc", "type": "file", "src": ["/tmp/a.pdf"] }] }, "url": "{{base}}/files" } }
       ]
     }"#;
 
@@ -355,7 +394,10 @@ mod tests {
 
         assert!(!left_out.contains(&"scripts".to_owned()), "an event with no script is nothing to leave out");
         assert!(left_out.contains(&"oauth2 auth".to_owned()));
-        assert!(left_out.contains(&"form-data bodies".to_owned()));
+        let upload = &c.requests[4];
+        assert_eq!((upload.body_mode, &upload.form_data, &upload.files), (BodyMode::Multipart, &vec![Kv::new("note", "hi")], &vec![Kv::new("doc", "/tmp/a.pdf")]));
+        let back = import(&export(&c)).unwrap().0;
+        assert_eq!((&back.requests[4].form_data, &back.requests[4].files), (&upload.form_data, &upload.files), "form-data goes out and comes back");
     }
 
     #[test]
