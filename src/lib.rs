@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod cookies;
 pub mod curl;
+pub mod disk;
 pub mod export;
 pub mod model;
 pub mod postman;
@@ -16,14 +17,14 @@ pub mod snippet;
 mod glue {
     use std::cell::RefCell;
 
-    use portix_extension::guest::portix::extension::{files, host, http, storage};
+    use portix_extension::guest::portix::extension::{files, folders, host, http, secrets, storage};
     use portix_extension::guest::{Guest, export_extension};
     use portix_extension::ui::{Direction, Field, Hover, Key, Node, Pair, Pick, Place, Row, Status, Style, Tab, TextSize, TextStyle, Token, TreeItem};
 
     use crate::model::{self, Auth, BodyMode, Collection, Environment, Folder, Kind, Kv, OAuth2, Request};
-    use crate::{auth, cookies, curl, export, postman, script, snippet};
+    use crate::{auth, cookies, curl, disk, export, postman, script, snippet};
 
-    /// The private file of each collection, in the order shown.
+    /// The folder of each collection, in the order shown; a `cN.json` from before folders is moved into one.
     const KEY: &str = "collections";
     /// The environment picker's choice for none.
     const NO_ENV: &str = "No env";
@@ -84,8 +85,14 @@ mod glue {
         loaded: bool,
         /// The response under the request rather than beside it.
         below: bool,
-        /// (file name, collection), in the order shown.
+        /// (folder, collection), in the order shown.
         collections: Vec<(String, Collection)>,
+        /// The files last read or written in each collection's folder, so a save writes only what changed.
+        disk: std::collections::BTreeMap<String, Vec<(String, String)>>,
+        /// The extension's own folder, where collections go until moved to one of the user's.
+        home: String,
+        /// Folders in the list that could not be read this time: kept in it, with their secrets.
+        missing: Vec<String>,
         /// The open tabs, each with the last answer of its request.
         tabs: Vec<(Open, Option<Result<Answer, String>>)>,
         active: Option<usize>,
@@ -138,6 +145,8 @@ mod glue {
         jar: Vec<cookies::Cookie>,
         /// The sidebar's search: requests by name or URL, folders, collections and environments by name.
         find: String,
+        /// The secret variables' values as last put in the keychain, by key.
+        kept: Vec<(String, String)>,
     }
 
     /// Unix seconds.
@@ -193,6 +202,83 @@ mod glue {
         node
     }
 
+    /// A collection's folder in the list, not a `cN.json` from before folders.
+    fn is_folder(name: &str) -> bool {
+        name.contains('/') || name.contains('\\')
+    }
+
+    /// A folder's own name, never the path above it.
+    fn folder_name(dir: &str) -> &str {
+        dir.rsplit(['/', '\\']).next().unwrap_or(dir)
+    }
+
+    /// The keychain keys of the collection in `dir` start with this.
+    fn scope(dir: &str) -> String {
+        format!("c/{}", disk::tag(dir))
+    }
+
+    /// Secret values come from the keychain; the files hold their names only.
+    fn fill_secrets(scope: &str, vars: &mut [Kv]) {
+        for v in vars.iter_mut().filter(|v| v.secret) {
+            v.value = secrets::get(&format!("{scope}/{}", v.key)).ok().flatten().unwrap_or_default();
+        }
+    }
+
+    fn at(dir: &str, rel: &str) -> String {
+        if rel.is_empty() { dir.into() } else { format!("{dir}/{rel}") }
+    }
+
+    /// The JSON files under `dir` by their path in it, and how many could not be read;
+    /// hidden ones (such as `.git`) are passed over.
+    fn read_tree(dir: &str) -> Result<(Vec<(String, String)>, usize), String> {
+        let (mut out, mut unread, mut todo) = (Vec::new(), 0, vec![String::new()]);
+        while let Some(rel) = todo.pop() {
+            for e in folders::entries(&at(dir, &rel))?.ok_or("The folder is gone.")?.into_iter().filter(|e| !e.name.starts_with('.')) {
+                let path = if rel.is_empty() { e.name.clone() } else { format!("{rel}/{}", e.name) };
+                if e.dir {
+                    if path.matches('/').count() < 16 {
+                        todo.push(path);
+                    }
+                } else if e.name.ends_with(".json") {
+                    match folders::read(&at(dir, &path)) {
+                        Ok(Some(t)) => out.push((path, t)),
+                        Ok(None) => {}
+                        Err(_) => unread += 1,
+                    }
+                }
+            }
+        }
+        out.sort();
+        Ok((out, unread))
+    }
+
+    /// Writes the files of `new` that `old` does not hold as they are, then removes
+    /// the ones of `old` no longer in it, and the folders that leaves empty.
+    fn write_tree(dir: &str, old: &[(String, String)], new: &[(String, String)]) -> Result<(), String> {
+        for (p, t) in new.iter().filter(|f| !old.contains(f)) {
+            folders::write(&at(dir, p), t)?;
+        }
+        // Some systems take Get.json and get.json as one file: a rename of the case keeps it.
+        let now: Vec<String> = new.iter().map(|(p, _)| p.to_lowercase()).collect();
+        let mut emptied = Vec::new();
+        for (p, _) in old.iter().filter(|(p, _)| !now.contains(&p.to_lowercase())) {
+            folders::remove(&at(dir, p))?;
+            let mut d = p.as_str();
+            while let Some((up, _)) = d.rsplit_once('/') {
+                emptied.push(up.to_owned());
+                d = up;
+            }
+        }
+        emptied.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+        emptied.dedup();
+        for d in emptied.into_iter().filter(|d| !now.iter().any(|p| p.starts_with(&format!("{}/", d.to_lowercase())))) {
+            if folders::entries(&at(dir, &d)).ok().flatten().is_some_and(|e| e.is_empty()) {
+                let _ = folders::remove(&at(dir, &d));
+            }
+        }
+        Ok(())
+    }
+
     fn bx(style: Style, children: Vec<Node>, click: Option<&str>, value: &str) -> Node {
         Node::Box { style, children, click: click.map(str::to_owned), value: value.into(), copy: None, tip: None, keys: vec![], pick: None }
     }
@@ -244,7 +330,8 @@ mod glue {
     /// Share: the collection as a file for Postman or another client, with
     /// what it holds and what it gives away.
     fn share_dialog(c: &Collection, format: &str) -> Node {
-        let (name, content) = export::file(c, format);
+        // Secret values stay in the keychain.
+        let (name, content) = export::file(&c.stored(), format);
         let about = export::FORMATS.iter().find(|f| f.0 == format).map_or("", |f| f.2);
         let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
         let mut folders: Vec<&[String]> = c.requests.iter().flat_map(|r| (1..=r.folder.len()).map(|n| &r.folder[..n])).collect();
@@ -281,7 +368,7 @@ mod glue {
             file,
         ];
         // OpenAPI carries no values of auth or variables but a server's default.
-        if c.has_credentials() && format != "OpenAPI" {
+        if c.stored().has_credentials() && format != "OpenAPI" {
             let note = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., padding_x: 10., padding_y: 8., radius: 6., border: Some(Token::Border), text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() };
             body.push(bx(note, vec![Node::Icon { name: "lock".into(), color: Some(Token::Amber), size: Some(14.) }, bx(Style { grow: true, ..Style::default() }, vec![label_node("Tokens, passwords and variable values go in as they are.")], None, "")], None, ""));
         }
@@ -371,8 +458,14 @@ mod glue {
                 items.extend([kind("new-http", "HTTP", Token::Accent, "HTTP"), kind("new-graphql", "GQL", Token::Amber, "GraphQL")]);
             }
             items.extend([item("new-collection", "folder", "Collection", None), item("env-add", "layers", "Environment", None)]);
+            // A collection kept in a folder of the user's, as a team keeps one in git.
+            let mut open = item("collection-open", "folder", "Open collection folder…", None);
+            if let Node::Box { pick, .. } = &mut open {
+                *pick = Some(Pick::Folder);
+            }
+            items.push(open);
             // It hangs from the + toward the page, as Postman's does, so the list stays in view.
-            add.push(bx(Style { padding_x: 4., padding_y: 4., absolute: true, top: Some(30.), left: Some(0.), width: Some(168.), float: true, background: Some(Token::SurfaceCard), border: Some(Token::Border), radius: 6., ..Style::default() }, items, None, ""));
+            add.push(bx(Style { padding_x: 4., padding_y: 4., absolute: true, top: Some(30.), left: Some(0.), width: Some(208.), float: true, background: Some(Token::SurfaceCard), border: Some(Token::Border), radius: 6., ..Style::default() }, items, None, ""));
         }
         // The filter fills the line on the left, as Postman's does; + and import sit on the right.
         let mut filter = vec![
@@ -420,12 +513,22 @@ mod glue {
             history: Vec::new(),
             jar: Vec::new(),
             find: String::new(),
+            kept: Vec::new(),
+            disk: Default::default(),
+            home: String::new(),
+            missing: Vec::new(),
         });
     }
 
     fn pairs(id: &str, rows: &[Kv], key_label: &str) -> Node {
-        let rows = rows.iter().map(|r| Pair { key: r.key.clone(), value: r.value.clone(), on: r.on }).collect();
+        let rows = rows.iter().map(|r| Pair { key: r.key.clone(), value: r.value.clone(), on: r.on, secret: None }).collect();
         Node::Pairs { id: id.into(), rows, key_label: key_label.into(), value_label: "Value".into() }
+    }
+
+    /// Variables, each with a lock that keeps its value in the keychain.
+    fn variable_pairs(id: &str, rows: &[Kv]) -> Node {
+        let rows = rows.iter().map(|r| Pair { key: r.key.clone(), value: r.value.clone(), on: r.on, secret: Some(r.secret) }).collect();
+        Node::Pairs { id: id.into(), rows, key_label: "Variable".into(), value_label: "Value".into() }
     }
 
     /// Files that came in by path, from a cURL command or a Postman file:
@@ -476,7 +579,7 @@ mod glue {
             let key = bx(Style { grow: true, ..Style::default() }, vec![one_field(&id, "key", &f.key)], None, "");
             out.push(bx(row.clone(), vec![tick(), key, file_chip(&f.value), drop_button("file-drop", &i.to_string(), "Leave this file out")], None, ""));
         }
-        out.push(bx(row, vec![tick(), Node::File { id: "file-add".into(), label: "Add file".into(), read: false }], None, ""));
+        out.push(bx(row, vec![tick(), Node::File { id: "file-add".into(), label: "Add file".into(), read: false, directory: false }], None, ""));
         out
     }
 
@@ -486,7 +589,7 @@ mod glue {
         let chosen = if file.is_empty() { quiet("No file chosen.") } else { file_chip(file) };
         let label = if file.is_empty() { "Choose file" } else { "Change file" };
         vec![
-            bx(row, vec![Node::File { id: "binary-file".into(), label: label.into(), read: false }, chosen], None, ""),
+            bx(row, vec![Node::File { id: "binary-file".into(), label: label.into(), read: false, directory: false }, chosen], None, ""),
             quiet("Sent as it is, as application/octet-stream unless a Content-Type header says otherwise. At most 100 MB."),
         ]
     }
@@ -769,34 +872,102 @@ mod glue {
             let json = |name| files::read(name).ok().flatten().unwrap_or_default();
             self.history = serde_json::from_str(&json(HISTORY)).unwrap_or_default();
             self.jar = serde_json::from_str(&json(JAR)).unwrap_or_default();
+            self.home = folders::home().unwrap_or_default();
             let names: Vec<String> = serde_json::from_str(&storage::get(KEY).unwrap_or_default()).unwrap_or_default();
-            self.collections = names
-                .into_iter()
-                .filter_map(|n| {
-                    let text = files::read(&n).ok().flatten()?;
-                    Some((n, serde_json::from_str(&text).ok()?))
-                })
-                .collect();
+            let (mut moved, mut failed) = (false, Vec::new());
+            for n in names {
+                if is_folder(&n) {
+                    match self.read_collection(&n) {
+                        Ok(c) => self.collections.push((n, c)),
+                        Err(e) => {
+                            failed.push(format!("{}: {e}", folder_name(&n)));
+                            self.missing.push(n);
+                        }
+                    }
+                    continue;
+                }
+                // A collection from before folders: into a folder of its own, and its file gone once all is written.
+                let Some(mut c) = files::read(&n).ok().flatten().and_then(|t| serde_json::from_str::<Collection>(&t).ok()) else { continue };
+                fill_secrets(&format!("c/{n}"), &mut c.variables);
+                let dir = self.free_dir(&self.home, &c.name);
+                match write_tree(&dir, &[], &disk::split(&c.stored())) {
+                    Ok(()) => {
+                        let _ = files::remove(&n);
+                        self.disk.insert(dir.clone(), disk::split(&c.stored()));
+                        self.collections.push((dir, c));
+                        moved = true;
+                    }
+                    Err(e) => failed.push(format!("{}: {e}", c.name)),
+                }
+            }
+            for e in &mut self.environments {
+                fill_secrets(&format!("e/{}", e.name), &mut e.variables);
+            }
+            self.kept = self.secret_vars();
+            if moved {
+                // Their secrets move to the folder's keys, and the list names the folders.
+                self.kept.clear();
+                self.sync_secrets();
+                let _ = self.save_list();
+            }
+            if !failed.is_empty() {
+                self.notice = Some((format!("Could not open {}", failed.join("; ")), true));
+            }
             if let Some(ci) = self.collections.iter().position(|(_, c)| !c.requests.is_empty()) {
                 self.open(Open::Request(ci, 0));
             }
         }
 
-        /// Writes collection `ci` and the list; a failure is said.
+        /// Every secret variable by its keychain key, `c/<folder's tag>/<name>`
+        /// or `e/<environment>/<name>`, with its value.
+        fn secret_vars(&self) -> Vec<(String, String)> {
+            let of = |scope: String, vars: &[Kv]| vars.iter().filter(|v| v.secret && !v.key.is_empty()).map(|v| (format!("{scope}/{}", v.key), v.value.clone())).collect::<Vec<_>>();
+            let collections = self.collections.iter().flat_map(|(n, c)| of(scope(n), &c.variables));
+            collections.chain(self.environments.iter().flat_map(|e| of(format!("e/{}", e.name), &e.variables))).collect()
+        }
+
+        /// Puts the secret values that changed in the keychain, and takes out
+        /// the ones no variable holds any more.
+        fn sync_secrets(&mut self) {
+            let now = self.secret_vars();
+            let mut failed = None;
+            for (k, v) in now.iter().filter(|kv| !self.kept.contains(kv)) {
+                if let Err(e) = secrets::set(k, v) {
+                    failed = Some(e);
+                }
+            }
+            let away: Vec<String> = self.missing.iter().map(|d| format!("{}/", scope(d))).collect();
+            for k in secrets::keys().into_iter().filter(|k| !now.iter().any(|(n, _)| n == k) && !away.iter().any(|a| k.starts_with(a))) {
+                let _ = secrets::remove(&k);
+            }
+            self.kept = now;
+            if let Some(e) = failed {
+                self.notice = Some((format!("Could not keep a secret in the keychain: {e}"), true));
+            }
+        }
+
+        /// Writes what changed of collection `ci` in its folder, and the list; a failure is said.
         fn save(&mut self, ci: usize) {
-            let Some((name, c)) = self.collections.get(ci) else { return };
-            let wrote = files::write(name, &serde_json::to_string(c).unwrap_or_default()).and_then(|_| self.save_list());
-            if let Err(e) = wrote {
+            let Some((dir, c)) = self.collections.get(ci) else { return };
+            let files = disk::split(&c.stored());
+            let wrote = write_tree(dir, self.disk.get(dir).map_or(&[][..], |f| &f[..]), &files);
+            if wrote.is_ok() {
+                self.disk.insert(dir.clone(), files);
+            }
+            if let Err(e) = wrote.and_then(|_| self.save_list()) {
                 self.notice = Some((format!("Could not save: {e}"), true));
             }
+            self.sync_secrets();
         }
 
         /// Writes the environments and which is in use; a failure is said.
         fn save_envs(&mut self) {
-            let wrote = files::write(ENVS, &serde_json::to_string(&self.environments).unwrap_or_default()).and_then(|_| storage::set(ENV, &self.environment));
+            let stored: Vec<Environment> = self.environments.iter().map(|e| Environment { name: e.name.clone(), variables: model::bare(&e.variables) }).collect();
+            let wrote = files::write(ENVS, &serde_json::to_string(&stored).unwrap_or_default()).and_then(|_| storage::set(ENV, &self.environment));
             if let Err(e) = wrote {
                 self.notice = Some((format!("Could not save: {e}"), true));
             }
+            self.sync_secrets();
         }
 
         /// Writes the history and the cookie jar; a failure is said.
@@ -813,14 +984,39 @@ mod glue {
         }
 
         fn save_list(&self) -> Result<(), String> {
-            let names: Vec<&String> = self.collections.iter().map(|(n, _)| n).collect();
+            let names: Vec<&String> = self.collections.iter().map(|(n, _)| n).chain(&self.missing).collect();
             storage::set(KEY, &serde_json::to_string(&names).unwrap_or_default())
         }
 
-        /// A new collection, with a file name not in use.
+        /// The collection in folder `dir`, with its secrets; remembers its files.
+        fn read_collection(&mut self, dir: &str) -> Result<Collection, String> {
+            let (files, unread) = read_tree(dir)?;
+            let (mut c, skipped) = disk::join(&files)?;
+            fill_secrets(&scope(dir), &mut c.variables);
+            self.disk.insert(dir.to_owned(), files.into_iter().filter(|(p, _)| !skipped.contains(p)).collect());
+            let bad = unread + skipped.len();
+            if bad > 0 {
+                self.notice = Some((format!("{bad} file{} in {} could not be read and {} left out.", if bad == 1 { "" } else { "s" }, folder_name(dir), if bad == 1 { "is" } else { "are" }), true));
+            }
+            Ok(c)
+        }
+
+        /// A folder in `parent` for a collection named `name`, not in use.
+        fn free_dir(&self, parent: &str, name: &str) -> String {
+            let there: Vec<String> = folders::entries(parent).ok().flatten().unwrap_or_default().into_iter().map(|e| e.name.to_lowercase()).collect();
+            let n = disk::free(&disk::file_name(name), |n| there.contains(&n.to_lowercase()) || self.collections.iter().any(|(d, _)| d.to_lowercase() == format!("{parent}/{n}").to_lowercase()));
+            format!("{parent}/{n}")
+        }
+
+        /// Whether collection `ci` lives in the extension's own folder, not one of the user's.
+        fn in_home(&self, ci: usize) -> bool {
+            !self.home.is_empty() && self.collections.get(ci).is_some_and(|(d, _)| d.starts_with(&format!("{}/", self.home)))
+        }
+
+        /// A new collection, in a folder of its own.
         fn add(&mut self, c: Collection) -> usize {
-            let n = (1..).find(|n| !self.collections.iter().any(|(f, _)| *f == format!("c{n}.json"))).unwrap_or(1);
-            self.collections.push((format!("c{n}.json"), c));
+            let dir = self.free_dir(&self.home, &c.name);
+            self.collections.push((dir, c));
             let ci = self.collections.len() - 1;
             self.save(ci);
             ci
@@ -1109,7 +1305,8 @@ mod glue {
                     k.auth = c.auth.clone();
                 }
                 let env = self.env().map(|e| e.variables.as_slice()).unwrap_or_default();
-                let own: Vec<Kv> = c.variables.iter().filter(|v| !env.iter().any(|e| e.on && e.key == v.key)).cloned().collect();
+                // A secret's value is not written into the history.
+                let own: Vec<Kv> = c.variables.iter().filter(|v| !v.secret && !env.iter().any(|e| e.on && e.key == v.key)).cloned().collect();
                 Request { examples: Vec::new(), folder: Vec::new(), pre_script: String::new(), post_script: String::new(), ..k.filled(&own) }
             };
             // Without scripts, a request goes as it always has.
@@ -1164,8 +1361,13 @@ mod glue {
             if ci >= self.collections.len() {
                 return;
             }
-            let (file, c) = self.collections.remove(ci);
-            let _ = files::remove(&file);
+            let home = self.in_home(ci);
+            let (dir, c) = self.collections.remove(ci);
+            // The user's own folder stays as it is; only Portix's own goes.
+            self.disk.remove(&dir);
+            if home {
+                let _ = folders::remove(&dir);
+            }
             self.forget(
                 |o| matches!(o, Open::Request(c, _) | Open::Settings(c) | Open::Folder(c, _) | Open::Example(c, ..) if c == ci),
                 |o| match o {
@@ -1176,8 +1378,83 @@ mod glue {
                     o => o,
                 },
             );
+            self.sync_secrets();
             self.notice = Some(match self.save_list() {
-                Ok(()) => (format!("Deleted {}.", c.name), false),
+                Ok(()) if home => (format!("Deleted {}.", c.name), false),
+                Ok(()) => (format!("Removed {} from the list; its folder {} stays.", c.name, folder_name(&dir)), false),
+                Err(e) => (format!("Could not save: {e}"), true),
+            });
+        }
+
+        /// Adds the collection in folder `dir`, chosen by the user, to the list.
+        fn open_folder(&mut self, dir: &str) {
+            if let Some(ci) = self.collections.iter().position(|(d, _)| d == dir) {
+                return self.open(Open::Settings(ci));
+            }
+            match self.read_collection(dir) {
+                Ok(c) => {
+                    self.missing.retain(|d| d != dir);
+                    let name = c.name.clone();
+                    self.collections.push((dir.to_owned(), c));
+                    self.kept = self.secret_vars();
+                    let ci = self.collections.len() - 1;
+                    if let Err(e) = self.save_list() {
+                        self.notice = Some((format!("Could not save: {e}"), true));
+                    } else if self.notice.is_none() {
+                        self.notice = Some((format!("Opened {name}."), false));
+                    }
+                    self.open(Open::Settings(ci));
+                }
+                Err(e) => self.notice = Some((format!("Could not open {}: {e}", folder_name(dir)), true)),
+            }
+        }
+
+        /// Reads collection `ci` from its folder again, for changes made outside Portix.
+        fn reload(&mut self, ci: usize) {
+            let Some(dir) = self.collections.get(ci).map(|(d, _)| d.clone()) else { return };
+            match self.read_collection(&dir) {
+                Ok(c) => {
+                    let name = c.name.clone();
+                    self.collections[ci].1 = c;
+                    self.kept = self.secret_vars();
+                    // Tabs on what is no longer there close; the rest stay.
+                    let c = &self.collections[ci].1;
+                    let (requests, folders) = (c.requests.iter().map(|r| r.examples.len()).collect::<Vec<_>>(), c.folders.len());
+                    self.forget(
+                        |o| match o {
+                            Open::Request(x, r) => x == ci && r >= requests.len(),
+                            Open::Example(x, r, e) => x == ci && requests.get(r).is_none_or(|n| e >= *n),
+                            Open::Folder(x, f) => x == ci && f >= folders,
+                            _ => false,
+                        },
+                        |o| o,
+                    );
+                    if self.notice.is_none() {
+                        self.notice = Some((format!("Reloaded {name}."), false));
+                    }
+                }
+                Err(e) => self.notice = Some((format!("Could not reload {}: {e}", folder_name(&dir)), true)),
+            }
+        }
+
+        /// Moves collection `ci` into a new folder in `parent`, chosen by the user.
+        fn move_to(&mut self, ci: usize, parent: &str) {
+            let Some((old, c)) = self.collections.get(ci) else { return };
+            let (old, files) = (old.clone(), disk::split(&c.stored()));
+            let dir = self.free_dir(parent, &c.name);
+            if let Err(e) = write_tree(&dir, &[], &files) {
+                self.notice = Some((format!("Could not move: {e}"), true));
+                return;
+            }
+            // Portix's own copy goes whole; in a folder of the user's, only the files Portix wrote.
+            let home = self.in_home(ci);
+            let was = self.disk.remove(&old).unwrap_or_default();
+            let _ = if home { folders::remove(&old) } else { write_tree(&old, &was, &[]) };
+            self.disk.insert(dir.clone(), files);
+            self.collections[ci].0 = dir.clone();
+            self.sync_secrets();
+            self.notice = Some(match self.save_list() {
+                Ok(()) => (format!("Moved to the folder {}.", folder_name(&dir)), false),
                 Err(e) => (format!("Could not save: {e}"), true),
             });
         }
@@ -1224,7 +1501,7 @@ mod glue {
                         sort(&mut children);
                         let id = format!("c{ci}");
                         let editing = self.renaming.as_deref() == Some(id.as_str());
-                        TreeItem { id, label: c.name.clone(), children, open: true, opens: true, editing, menu: ["Add request", "Share", "Duplicate", "Copy"].map(String::from).into_iter().chain(paste).chain(["Rename", "Delete"].map(String::from)).collect(), ..Default::default() }
+                        TreeItem { id, label: c.name.clone(), children, open: true, opens: true, editing, menu: ["Add request", "Share", "Duplicate", "Copy"].map(String::from).into_iter().chain(paste).chain(["Rename", "Reload", "Delete"].map(String::from)).collect(), ..Default::default() }
                     })
                     .collect();
                 let selected = self.current().map(|o| match o {
@@ -1333,7 +1610,7 @@ mod glue {
                     let e = &self.environments[i];
                     main.push(live("env", vec![field("name", "Name", &e.name)]));
                     main.push(Node::text("Pick it at the right of the tabs: its variables go over the collection's.", TextStyle::Muted));
-                    main.push(pairs("env-vars", &e.variables, "Variable"));
+                    main.push(variable_pairs("env-vars", &e.variables));
                     main.push(Node::row(vec![Node::Button { id: "env-drop-ask".into(), label: "Delete environment".into(), primary: false }]));
                 }
                 Some(open) if self.request(open).is_some() => {
@@ -1358,11 +1635,16 @@ mod glue {
             }
             if let Some(ci) = self.dropping {
                 let name = self.collections.get(ci).map_or("", |(_, c)| c.name.as_str());
+                let (verb, text) = if self.in_home(ci) {
+                    ("Delete", "Its requests and variables are removed from Portix. Export it first to keep a copy.".into())
+                } else {
+                    ("Remove", format!("It leaves Portix's list; its folder {} and the files in it stay as they are.", self.collections.get(ci).map_or("", |(d, _)| folder_name(d))))
+                };
                 main.push(Node::Confirm {
                     id: "drop".into(),
-                    title: format!("Delete {name}?"),
-                    text: "Its requests and variables are removed from Portix. Export it first to keep a copy.".into(),
-                    confirm: "Delete".into(),
+                    title: format!("{verb} {name}?"),
+                    text,
+                    confirm: verb.into(),
                 });
             }
             // Scripts from elsewhere run on every Send, with the environment's variables at hand.
@@ -1480,13 +1762,14 @@ mod glue {
 
         fn request_page(&self, main: &mut Vec<Node>, c: &Collection, r: &Request, answer: Option<&Result<Answer, String>>) {
             // `{{name}}` in the fields below shows in colour, its value on hover.
-            let shown = |vars: &[Kv]| vars.iter().map(|v| Pair { key: v.key.clone(), value: v.value.clone(), on: v.on }).collect();
+            // A secret's value is not shown where the pointer happens to rest.
+            let shown = |vars: &[Kv]| vars.iter().map(|v| Pair { key: v.key.clone(), value: if v.secret { "\u{2022}".repeat(8) } else { v.value.clone() }, on: v.on, secret: None }).collect();
             main.push(Node::Variables { values: shown(&c.variables), scope: "Collection".into(), change: Some("variable".into()) });
             if let Some(e) = self.env() {
                 main.push(Node::Variables { values: shown(&e.variables), scope: e.name.clone(), change: Some("variable".into()) });
             }
             // `{{$guid}}` and the like: what each gives, under its own badge.
-            let generated = model::DYNAMIC.iter().map(|(k, v)| Pair { key: (*k).into(), value: format!("{v}, new on each send"), on: true }).collect();
+            let generated = model::DYNAMIC.iter().map(|(k, v)| Pair { key: (*k).into(), value: format!("{v}, new on each send"), on: true, secret: None }).collect();
             main.push(Node::Variables { values: generated, scope: "Generated".into(), change: None });
             // The address bar: method, url, Send. The tab names the request; Rename edits it.
             let method = if r.kind == Kind::Graphql {
@@ -1839,7 +2122,7 @@ mod glue {
                     main.push(Node::row(vec![Node::Select { id: "collection-auth".into(), label: "Type".into(), options: auths, selected: Some(c.auth.label().into()) }]));
                     auth_fields(main, "collection-auth-edit", &c.auth);
                 }
-                "variables" => main.push(pairs("collection-variables", &c.variables, "Variable")),
+                "variables" => main.push(variable_pairs("collection-variables", &c.variables)),
                 "scripts" => {
                     main.push(Node::text("Runs on every request in this collection, before the request's own script.", TextStyle::Muted));
                     script_editor(main, self.script_phase, "collection-", &c.pre_script, &c.post_script);
@@ -1848,13 +2131,22 @@ mod glue {
                     main.push(live("collection", vec![field("name", "Name", &c.name)]));
                     let n = c.requests.len();
                     main.push(Node::text(format!("{n} request{}", if n == 1 { "" } else { "s" }), TextStyle::Muted));
-                    if c.has_credentials() {
+                    // Where it lives, by the folder's name only.
+                    let ci = self.current().and_then(|o| if let Open::Settings(ci) = o { Some(ci) } else { None }).unwrap_or(usize::MAX);
+                    let place = match self.collections.get(ci) {
+                        _ if self.in_home(ci) => "Kept in Portix. Move it to a folder of yours to keep it in git with your project.".to_owned(),
+                        Some((dir, _)) => format!("Kept in the folder {}, as collection.json and a file per request.", folder_name(dir)),
+                        None => String::new(),
+                    };
+                    main.push(Node::text(place, TextStyle::Muted));
+                    if c.stored().has_credentials() {
                         // A quiet note by the button it is about, not an alarm.
                         let note = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., padding_x: 10., padding_y: 8., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceCard), text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() };
                         main.push(bx(note, vec![Node::Icon { name: "lock".into(), color: Some(Token::Amber), size: Some(14.) }, label_node("The export carries this collection's tokens, passwords and variable values as they are. Share the file with care.")], None, ""));
                     }
                     main.push(Node::row(vec![
-                        Node::Save { id: "export".into(), label: "Export to Postman…".into(), name: postman::file_name(c), content: postman::export(c) },
+                        Node::Save { id: "export".into(), label: "Export to Postman…".into(), name: postman::file_name(c), content: postman::export(&c.stored()) },
+                        Node::File { id: "collection-move".into(), label: "Move to folder…".into(), read: false, directory: true },
                         Node::Button { id: "drop-ask".into(), label: "Delete collection".into(), primary: false },
                     ]));
                 }
@@ -1990,6 +2282,12 @@ mod glue {
                     self.open(Open::Example(ci, ri, ei));
                 }
                 "import" => self.import(value),
+                "collection-open" => self.open_folder(value),
+                "collection-move" => {
+                    if let Some(Open::Settings(ci)) = self.current() {
+                        self.move_to(ci, value);
+                    }
+                }
                 "tree" => match self.item(value) {
                     Some(Item::Collection(ci)) => self.open(Open::Settings(ci)),
                     Some(Item::Request(ci, ri)) => self.open(Open::Request(ci, ri)),
@@ -2138,6 +2436,7 @@ mod glue {
                         (Some(Item::Request(ci, ri)), "Delete") => self.dropping_request = Some((ci, ri)),
                         (Some(Item::Collection(ci)), "Delete") => self.dropping = Some(ci),
                         (Some(Item::Collection(ci)), "Share") => self.sharing = Some(ci),
+                        (Some(Item::Collection(ci)), "Reload") => self.reload(ci),
                         (Some(Item::Collection(ci)), "Add request") => self.new_request_in(Kind::Http, ci, Vec::new()),
                         (Some(Item::Folder(ci, folder)), "Add request") => self.new_request_in(Kind::Http, ci, folder),
                         (Some(Item::Collection(ci)), "Duplicate") => {

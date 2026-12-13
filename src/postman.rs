@@ -314,7 +314,14 @@ fn auth_json(a: &Auth) -> Option<Value> {
 }
 
 fn kv_json(p: &Kv) -> Value {
-    if p.on { json!({ "key": p.key, "value": p.value }) } else { json!({ "key": p.key, "value": p.value, "disabled": true }) }
+    let mut v = json!({ "key": p.key, "value": p.value });
+    if !p.on {
+        v["disabled"] = true.into();
+    }
+    if p.secret {
+        v["type"] = "secret".into();
+    }
+    v
 }
 
 /// A file name for an export: the collection's name, safe on every system.
@@ -339,7 +346,7 @@ fn events(pre: &str, post: &str) -> Option<Value> {
 }
 
 fn kv(v: &Value, key: &str) -> Option<Kv> {
-    Some(Kv { key: str_of(v, key)?.to_owned(), value: text_of(&v["value"]), on: !v["disabled"].as_bool().unwrap_or(false) })
+    Some(Kv { key: str_of(v, key)?.to_owned(), value: text_of(&v["value"]), on: !v["disabled"].as_bool().unwrap_or(false), secret: v["type"] == "secret" })
 }
 
 /// A file's path as Postman keeps it: a string, or a list whose first is used.
@@ -493,6 +500,9 @@ mod tests {
         let e = environment(text).unwrap();
         assert_eq!(e.name, "Dev");
         assert_eq!(e.variables, vec![Kv::new("base", "http://x"), Kv { on: false, ..Kv::new("off", "1") }, Kv::new("n", "3")]);
+        let secret = kv(&serde_json::json!({ "key": "token", "value": "t", "type": "secret" }), "key").unwrap();
+        assert!(secret.secret);
+        assert_eq!(kv_json(&secret)["type"], "secret");
         assert!(environment(r#"{"info":{"name":"c"},"item":[]}"#).is_none());
         assert!(environment("not json").is_none());
     }
