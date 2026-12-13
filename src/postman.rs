@@ -1,11 +1,11 @@
 //! Postman collections (format v2.0 and v2.1) in and out.
 //!
 //! What this extension has no place for is left out on import and said so:
-//! scripts, file uploads and auth other than Bearer, Basic and API key.
+//! file uploads and auth other than Bearer, Basic and API key.
 
 use serde_json::{Value, json};
 
-use crate::model::{Auth, BodyMode, Collection, Kind, Kv, RAW, Request};
+use crate::model::{Auth, BodyMode, Collection, Environment, Example, Folder, Kind, Kv, RAW, Request};
 
 const SCHEMA: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
 
@@ -25,32 +25,68 @@ pub fn import(text: &str) -> Result<(Collection, Vec<String>), String> {
         Auth::Inherit => Auth::None,
         a => a,
     };
-    if has_events(v) {
-        left_out.push("scripts".into());
-    }
-    items(list(v, "item"), &[], None, &mut c.requests, &mut left_out);
+    (c.pre_script, c.post_script) = (script(v, "prerequest"), script(v, "test"));
+    items(list(v, "item"), &[], None, &mut c, &mut left_out);
     left_out.dedup();
     Ok((c, left_out))
 }
 
-fn items(found: &[Value], folder: &[String], folder_auth: Option<&Auth>, out: &mut Vec<Request>, left_out: &mut Vec<String>) {
+/// The environment in a Postman environment file, or None when it is not one.
+pub fn environment(text: &str) -> Option<Environment> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    // An export from Postman's API wraps it: {"environment": {...}}.
+    let v = v.get("environment").unwrap_or(&v);
+    if v.get("info").is_some() || !v["values"].is_array() || !(v["_postman_variable_scope"] == "environment" || v.get("name").is_some()) {
+        return None;
+    }
+    let variables = list(v, "values")
+        .iter()
+        .filter_map(|x| {
+            let mut kv = kv(x, "key")?;
+            kv.on = x["enabled"].as_bool().unwrap_or(true);
+            Some(kv)
+        })
+        .collect();
+    Some(Environment { name: str_of(v, "name").unwrap_or("Imported").to_owned(), variables })
+}
+
+fn items(found: &[Value], folder: &[String], folder_auth: Option<&Auth>, c: &mut Collection, left_out: &mut Vec<String>) {
     for item in found {
         let name = str_of(item, "name").unwrap_or("Untitled").to_owned();
-        if has_events(item) {
-            left_out.push("scripts".into());
-        }
         let Some(r) = item.get("request") else {
             // A folder: its own auth, if it has one, for what is in it.
             let own = item.get("auth").map(|a| auth(Some(a), left_out)).filter(|a| *a != Auth::Inherit);
             let inner: Vec<String> = folder.iter().cloned().chain([name]).collect();
-            items(list(item, "item"), &inner, own.as_ref().or(folder_auth), out, left_out);
+            let (pre_script, post_script) = (script(item, "prerequest"), script(item, "test"));
+            if !pre_script.is_empty() || !post_script.is_empty() {
+                c.folders.push(Folder { path: inner.clone(), pre_script, post_script });
+            }
+            items(list(item, "item"), &inner, own.as_ref().or(folder_auth), c, left_out);
             continue;
         };
         let mut req = request(name, folder, r, left_out);
+        (req.pre_script, req.post_script) = (script(item, "prerequest"), script(item, "test"));
+        // Its saved responses, each with the request that got it (the request itself when that is missing).
+        req.examples = list(item, "response")
+            .iter()
+            .map(|x| {
+                let sent = x.get("originalRequest").map_or_else(|| req.clone(), |o| request(String::new(), folder, o, &mut Vec::new()));
+                Example {
+                    name: str_of(x, "name").unwrap_or("Example").to_owned(),
+                    method: sent.method,
+                    url: sent.url,
+                    headers: sent.headers,
+                    body: sent.body,
+                    status: x["code"].as_u64().and_then(|c| u16::try_from(c).ok()).unwrap_or(200),
+                    response_headers: list(x, "header").iter().filter_map(|h| kv(h, "key")).collect(),
+                    response: text_of(&x["body"]),
+                }
+            })
+            .collect();
         if let (Auth::Inherit, Some(a)) = (&req.auth, folder_auth) {
             req.auth = a.clone();
         }
-        out.push(req);
+        c.requests.push(req);
     }
 }
 
@@ -152,11 +188,15 @@ pub fn export(c: &Collection) -> String {
     let mut root: Vec<Value> = Vec::new();
     for r in &c.requests {
         let mut level = &mut root;
-        for f in &r.folder {
+        for (n, f) in r.folder.iter().enumerate() {
             let at = match level.iter().position(|v| v.get("request").is_none() && str_of(v, "name") == Some(f)) {
                 Some(at) => at,
                 None => {
-                    level.push(json!({ "name": f, "item": [] }));
+                    let mut folder = json!({ "name": f, "item": [] });
+                    if let Some(e) = c.folders.iter().find(|x| x.path == r.folder[..=n]).and_then(|x| events(&x.pre_script, &x.post_script)) {
+                        folder["event"] = e;
+                    }
+                    level.push(folder);
                     level.len() - 1
                 }
             };
@@ -176,11 +216,31 @@ pub fn export(c: &Collection) -> String {
             }
             BodyMode::Form => request["body"] = json!({ "mode": "urlencoded", "urlencoded": r.form.iter().map(kv_json).collect::<Vec<_>>() }),
         }
-        level.push(json!({ "name": r.name, "request": request }));
+        let mut item = json!({ "name": r.name, "request": request });
+        if !r.examples.is_empty() {
+            item["response"] = r
+                .examples
+                .iter()
+                .map(|x| {
+                    let mut sent = json!({ "method": x.method, "header": x.headers.iter().map(kv_json).collect::<Vec<_>>(), "url": { "raw": x.url } });
+                    if !x.body.is_empty() {
+                        sent["body"] = json!({ "mode": "raw", "raw": x.body });
+                    }
+                    json!({ "name": x.name, "originalRequest": sent, "status": crate::model::reason(x.status), "code": x.status, "header": x.response_headers.iter().map(kv_json).collect::<Vec<_>>(), "body": x.response })
+                })
+                .collect();
+        }
+        if let Some(e) = events(&r.pre_script, &r.post_script) {
+            item["event"] = e;
+        }
+        level.push(item);
     }
     let mut file = json!({ "info": { "name": c.name, "schema": SCHEMA }, "item": root, "variable": c.variables.iter().map(kv_json).collect::<Vec<_>>() });
     if let Some(a) = auth_json(&c.auth) {
         file["auth"] = a;
+    }
+    if let Some(e) = events(&c.pre_script, &c.post_script) {
+        file["event"] = e;
     }
     serde_json::to_string_pretty(&file).unwrap_or_default()
 }
@@ -206,8 +266,19 @@ pub fn file_name(c: &Collection) -> String {
     format!("{}.postman_collection.json", if base.trim().is_empty() { "collection" } else { base.trim() })
 }
 
-fn has_events(v: &Value) -> bool {
-    v.get("event").and_then(Value::as_array).is_some_and(|e| !e.is_empty())
+/// The script `v` runs on `listen` (prerequest or test), its lines joined.
+fn script(v: &Value, listen: &str) -> String {
+    let Some(e) = list(v, "event").iter().find(|e| str_of(e, "listen") == Some(listen)) else { return String::new() };
+    match &e["script"]["exec"] {
+        Value::Array(lines) => lines.iter().map(text_of).collect::<Vec<_>>().join("\n"),
+        exec => text_of(exec),
+    }
+}
+
+/// Postman's events for these scripts, or None when both are empty.
+fn events(pre: &str, post: &str) -> Option<Value> {
+    let e: Vec<Value> = [("prerequest", pre), ("test", post)].iter().filter(|(_, s)| !s.is_empty()).map(|(listen, s)| json!({ "listen": listen, "script": { "type": "text/javascript", "exec": s.split('\n').collect::<Vec<_>>() } })).collect();
+    (!e.is_empty()).then_some(Value::Array(e))
 }
 
 fn kv(v: &Value, key: &str) -> Option<Kv> {
@@ -282,7 +353,7 @@ mod tests {
         assert_eq!((login.url.as_str(), &login.auth), ("https://api.shop.test/login", &Auth::None));
         assert_eq!((&login.body_mode, &login.form), (&BodyMode::Form, &vec![Kv::new("user", "a b")]));
 
-        assert!(left_out.contains(&"scripts".to_owned()));
+        assert!(!left_out.contains(&"scripts".to_owned()), "an event with no script is nothing to leave out");
         assert!(left_out.contains(&"oauth2 auth".to_owned()));
         assert!(left_out.contains(&"form-data bodies".to_owned()));
     }
@@ -306,6 +377,56 @@ mod tests {
         assert_eq!((r.kind, r.query.as_str(), r.variables.as_str()), (Kind::Graphql, "{ me { id } }", "{\"a\":1}"));
         let (again, _) = import(&export(&c)).unwrap();
         assert_eq!(again.requests[0], *r);
+    }
+
+    #[test]
+    fn scripts_import_and_export_back() {
+        let text = r#"{"info":{"name":"S","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+          "event":[{"listen":"prerequest","script":{"type":"text/javascript","exec":["pm.environment.set('a', 1);"]}}],
+          "item":[{"name":"r","event":[{"listen":"test","script":{"exec":["pm.test('ok', () => {});","// end"]}}],"request":{"method":"GET","url":"http://x"}}]}"#;
+        let (c, left_out) = import(text).unwrap();
+        assert_eq!(c.pre_script, "pm.environment.set('a', 1);");
+        assert_eq!(c.requests[0].post_script, "pm.test('ok', () => {});\n// end");
+        assert!(left_out.is_empty());
+        let (back, _) = import(&export(&c)).unwrap();
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn folder_scripts_import_and_export_back() {
+        let text = r#"{"info":{"name":"S","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+          "item":[{"name":"F","event":[{"listen":"prerequest","script":{"exec":["a"]}}],"item":[
+            {"name":"G","event":[{"listen":"test","script":{"exec":["b"]}}],"item":[{"name":"r","request":{"method":"GET","url":"http://x"}}]}]}]}"#;
+        let (c, left_out) = import(text).unwrap();
+        assert!(left_out.is_empty());
+        let f = |path: &[&str], pre: &str, post: &str| Folder { path: path.iter().map(|p| p.to_string()).collect(), pre_script: pre.into(), post_script: post.into() };
+        assert_eq!(c.folders, vec![f(&["F"], "a", ""), f(&["F", "G"], "", "b")]);
+        assert_eq!(import(&export(&c)).unwrap().0, c);
+    }
+
+    #[test]
+    fn examples_import_and_export_back() {
+        let text = r#"{"info":{"name":"E","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+          "item":[{"name":"update-deposit","request":{"method":"PUT","url":"{{base}}/retirement/monthly-deposit"},
+            "response":[{"name":"example","originalRequest":{"method":"PUT","header":[{"key":"X","value":"1"}],"body":{"mode":"raw","raw":"{\"a\":1}"},"url":{"raw":"{{base}}/retirement/monthly-deposit"}},
+              "status":"OK","code":200,"header":[{"key":"Content-Type","value":"application/json"}],"body":"{\"responseCode\":\"00\"}"}]}]}"#;
+        let (c, left_out) = import(text).unwrap();
+        assert!(left_out.is_empty());
+        let x = &c.requests[0].examples[0];
+        assert_eq!((x.name.as_str(), x.method.as_str(), x.url.as_str(), x.status), ("example", "PUT", "{{base}}/retirement/monthly-deposit", 200));
+        assert_eq!((x.headers.clone(), x.body.as_str()), (vec![Kv::new("X", "1")], "{\"a\":1}"));
+        assert_eq!((x.response_headers.clone(), x.response.as_str()), (vec![Kv::new("Content-Type", "application/json")], "{\"responseCode\":\"00\"}"));
+        assert_eq!(import(&export(&c)).unwrap().0, c);
+    }
+
+    #[test]
+    fn reads_a_postman_environment_and_nothing_else() {
+        let text = r#"{"id":"1","name":"Dev","values":[{"key":"base","value":"http://x","enabled":true},{"key":"off","value":"1","enabled":false},{"key":"n","value":3}],"_postman_variable_scope":"environment"}"#;
+        let e = environment(text).unwrap();
+        assert_eq!(e.name, "Dev");
+        assert_eq!(e.variables, vec![Kv::new("base", "http://x"), Kv { on: false, ..Kv::new("off", "1") }, Kv::new("n", "3")]);
+        assert!(environment(r#"{"info":{"name":"c"},"item":[]}"#).is_none());
+        assert!(environment("not json").is_none());
     }
 
     #[test]
