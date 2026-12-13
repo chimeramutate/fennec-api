@@ -106,6 +106,8 @@ mod glue {
         requesting: bool,
         /// The sidebar's Collections and Environments sections that are closed.
         folded: [bool; 2],
+        /// The sidebar's search: requests by name or URL, folders, collections and environments by name.
+        find: String,
     }
 
     /// A small square button holding one icon, with a tooltip.
@@ -127,6 +129,14 @@ mod glue {
     }
 
     /// A primitive box; with `click`, clicking it sends that event with `value`.
+    /// `node`, a box, sending `event` on `keys`.
+    fn keyed(mut node: Node, keys: &str, event: &str) -> Node {
+        if let Node::Box { keys: k, .. } = &mut node {
+            k.push(Key { keys: keys.into(), event: event.into() });
+        }
+        node
+    }
+
     fn bx(style: Style, children: Vec<Node>, click: Option<&str>, value: &str) -> Node {
         Node::Box { style, children, click: click.map(str::to_owned), value: value.into(), copy: None, tip: None, keys: vec![], pick: None }
     }
@@ -190,7 +200,7 @@ mod glue {
 
     /// The sidebar's top: a + for something new and an import button. The +
     /// shows a menu as Postman's does: Request, whose kinds open under it, Collection and Environment.
-    fn side_head(adding: bool, requesting: bool) -> Node {
+    fn side_head(adding: bool, requesting: bool, find: &str) -> Node {
         let row = Style { direction: Direction::Row, align: Some(Place::Center), ..Style::default() };
         let line = Style { gap: 8., padding_x: 6., padding_y: 4., radius: 4., hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..row.clone() };
         let text = |label: &str| Node::Label { text: label.into(), style: Style { text_size: Some(TextSize::Sm), grow: true, ..Style::default() }, marks: vec![] };
@@ -214,7 +224,16 @@ mod glue {
             // It hangs from the + toward the page, as Postman's does, so the list stays in view.
             add.push(bx(Style { padding_x: 4., padding_y: 4., absolute: true, top: Some(30.), left: Some(0.), width: Some(168.), float: true, background: Some(Token::SurfaceCard), border: Some(Token::Border), radius: 6., ..Style::default() }, items, None, ""));
         }
-        bx(Style { justify: Some(Place::End), gap: 2., padding_y: 4., ..row }, vec![bx(Style::default(), add, None, ""), icon_button("import", "download", "Import a Postman collection or environment", Some(Pick::Text))], None, "")
+        // The filter fills the line on the left, as Postman's does; + and import sit on the right.
+        let mut filter = vec![
+            Node::Icon { name: "filter_list".into(), color: Some(Token::Muted), size: Some(16.) },
+            Node::Input { id: "find".into(), value: find.into(), placeholder: "Search".into(), style: Style { grow: true, ..Style::default() }, change: Some("find".into()), submit: None, multiline: false, bare: true },
+        ];
+        if !find.is_empty() {
+            filter.push(icon_button("find-clear", "close", "Clear (Esc)", None));
+        }
+        let filter = keyed(bx(Style { grow: true, padding_x: 8., gap: 2., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceDark), ..row.clone() }, filter, None, ""), "escape", "find-clear");
+        bx(Style { gap: 4., padding_y: 4., ..row }, vec![filter, bx(Style::default(), add, None, ""), icon_button("import", "download", "Import a Postman collection or environment", Some(Pick::Text))], None, "")
     }
 
     thread_local! {
@@ -242,6 +261,7 @@ mod glue {
             dropping_env: None,
             requesting: false,
             folded: [false; 2],
+            find: String::new(),
         });
     }
 
@@ -759,20 +779,28 @@ mod glue {
 
         fn view(&self) -> Node {
             // One column with no gaps, so the sections sit close as Postman's do.
-            let mut side = vec![side_head(self.adding, self.requesting), section("side-collections", "Collections", !self.folded[0])];
+            let q = self.find.trim().to_lowercase();
+            let has = |t: &str| t.to_lowercase().contains(&q);
+            let mut side = vec![side_head(self.adding, self.requesting, &self.find), section("side-collections", "Collections", !self.folded[0])];
             if self.folded[0] {
             } else if self.collections.is_empty() {
                 side.push(Node::text("No collections yet.", TextStyle::Muted));
             } else {
-                let items = self
+                let items: Vec<TreeItem> = self
                     .collections
                     .iter()
                     .enumerate()
-                    .map(|(ci, (_, c))| {
+                    // With a search, a collection named so shows whole, else only the requests that match, in their folders.
+                    .filter_map(|(ci, (_, c))| {
+                        let whole = q.is_empty() || has(&c.name);
+                        let shown = move |r: &Request| whole || has(&r.name) || has(&r.url) || r.folder.iter().any(|f| has(f));
+                        (whole || c.requests.iter().any(shown)).then_some((ci, c, shown))
+                    })
+                    .map(|(ci, c, shown)| {
                         let mut children = Vec::new();
                         let paste = self.clip.iter().map(|_| "Paste".to_owned());
                         let folder_menu: Vec<String> = ["Add request", "Duplicate", "Copy"].map(String::from).into_iter().chain(paste.clone()).collect();
-                        for (ri, r) in c.requests.iter().enumerate() {
+                        for (ri, r) in c.requests.iter().enumerate().filter(|(_, r)| shown(r)) {
                             let (tag, tone) = tag(r);
                             place(&mut children, ci, &r.folder, 0, TreeItem { id: format!("{ci}/{ri}"), label: r.name.clone(), tag: tag.into(), tone, menu: ["Duplicate", "Copy", "Rename", "Delete"].map(String::from).to_vec(), drag: true, editing: self.renaming.as_deref() == Some(format!("{ci}/{ri}").as_str()), ..Default::default() }, &folder_menu);
                         }
@@ -788,6 +816,9 @@ mod glue {
                     Open::Folder(ci, fi) => self.collections.get(ci).and_then(|(_, c)| c.folders.get(fi)).map_or(String::new(), |f| format!("{ci}/f/{}", f.path.join("/"))),
                     Open::Draft(_) | Open::Environment(_) => String::new(),
                 });
+                if items.is_empty() {
+                    side.push(Node::text(format!("No collection, folder or request matches \"{}\".", self.find.trim()), TextStyle::Muted));
+                }
                 side.push(Node::Tree { id: "tree".into(), items, selected });
             }
             side.push(rule());
@@ -796,7 +827,11 @@ mod glue {
                 if self.environments.is_empty() {
                     side.push(Node::text("No environments yet. One holds variables such as a base URL for Dev or Prod.", TextStyle::Muted));
                 }
-                for (i, e) in self.environments.iter().enumerate() {
+                let shown: Vec<_> = self.environments.iter().enumerate().filter(|(_, e)| has(&e.name)).collect();
+                if shown.is_empty() && !self.environments.is_empty() {
+                    side.push(Node::text("No environment matches.", TextStyle::Muted));
+                }
+                for (i, e) in shown {
                     let open = self.current() == Some(Open::Environment(i));
                     let style = Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Between), padding_x: 22., padding_y: 6., radius: 4., background: open.then_some(Token::Selected), hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() };
                     let name = Node::Label { text: e.name.clone(), style: Style { text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] };
@@ -806,7 +841,8 @@ mod glue {
                 }
             }
             side.push(rule());
-            let side = vec![bx(Style { full_width: true, ..Style::default() }, side, None, "")];
+            // Cmd+F over the sidebar goes to its filter; over the response, to the body's find bar.
+            let side = vec![keyed(bx(Style { full_width: true, ..Style::default() }, side, None, ""), "secondary-f", "find-focus")];
             let mut main = Vec::new();
             if let Some((text, error)) = &self.notice {
                 main.push(Node::text(text.clone(), if *error { TextStyle::Error } else { TextStyle::Muted }));
@@ -940,14 +976,14 @@ mod glue {
                     ], None, ""),
                     bx(Style { gap: 6., ..Style::default() }, vec![
                         strong("Request name"),
-                        Node::Input { id: "save-name".into(), value: saving.name.clone(), placeholder: String::new(), style: Style { full_width: true, ..Style::default() }, change: Some("save-name".into()), submit: ready.then(|| "save-do".into()), multiline: false },
+                        Node::Input { id: "save-name".into(), value: saving.name.clone(), placeholder: String::new(), style: Style { full_width: true, ..Style::default() }, change: Some("save-name".into()), submit: ready.then(|| "save-do".into()), multiline: false, bare: false },
                     ], None, ""),
                     bx(Style { gap: 6., ..Style::default() }, vec![
                         bx(Style { direction: Direction::Row, gap: 6., ..Style::default() }, vec![strong("Save to"), muted(&place)], None, ""),
                         bx(Style { border: Some(Token::Border), radius: 6., ..Style::default() }, vec![
                             bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., padding_x: 10., padding_y: 6., ..Style::default() }, vec![
                                 Node::Icon { name: "search".into(), color: Some(Token::Muted), size: Some(16.) },
-                                Node::Input { id: "save-filter".into(), value: saving.filter.clone(), placeholder: "Search for collection or folder".into(), style: Style { grow: true, ..Style::default() }, change: Some("save-filter".into()), submit: None, multiline: false },
+                                Node::Input { id: "save-filter".into(), value: saving.filter.clone(), placeholder: "Search for collection or folder".into(), style: Style { grow: true, ..Style::default() }, change: Some("save-filter".into()), submit: None, multiline: false, bare: false },
                             ], None, ""),
                             Node::Scroll { id: "save-places".into(), style: Style { max_height: Some(260.), padding_x: 4., padding_y: 4., ..Style::default() }, children: rows, lazy: false },
                         ], None, ""),
@@ -1265,6 +1301,8 @@ mod glue {
                     self.open(saved);
                 }
                 "new-graphql" => self.new_request(Kind::Graphql),
+                "find" => self.find = value.to_owned(),
+                "find-clear" => self.find.clear(),
                 "import" => self.import(value),
                 "tree" => match self.item(value) {
                     Some(Item::Collection(ci)) => self.open(Open::Settings(ci)),
