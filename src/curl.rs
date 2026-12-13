@@ -116,7 +116,12 @@ pub fn parse(text: &str) -> Option<(Request, Vec<String>)> {
                     r.headers.push(Kv::new(k.trim(), v.trim()));
                 }
             }
-            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" => data.push(value()),
+            // `@file` sends a file: binary, chosen again before it is sent.
+            "--data-binary" | "-d" | "--data" => match value() {
+                v if v.len() > 1 && v.starts_with('@') && flag != "--data-raw" => r.file = v[1..].to_owned(),
+                v => data.push(v),
+            },
+            "--data-raw" | "--data-ascii" => data.push(value()),
             "--data-urlencode" => {
                 let v = value();
                 data.push(match v.split_once('=') {
@@ -144,8 +149,13 @@ pub fn parse(text: &str) -> Option<(Request, Vec<String>)> {
             "-G" | "--get" => get = true,
             "-I" | "--head" => head = true,
             "-F" | "--form" | "--form-string" => {
-                value();
-                left_out.push("form-data fields (-F)".to_owned());
+                let v = value();
+                let (k, v) = v.split_once('=').unwrap_or((&v, ""));
+                // `name=@path;type=…` (or `<path`, its text) is a file; --form-string is always text.
+                match v.strip_prefix(['@', '<']).filter(|_| flag != "--form-string") {
+                    Some(path) => r.files.push(Kv::new(k, path.split(';').next().unwrap_or(path).trim_matches('"'))),
+                    None => r.form_data.push(Kv::new(k, v)),
+                }
             }
             f if SKIPPED.contains(&f) => drop(value()),
             f if f.starts_with('-') => {}
@@ -158,8 +168,15 @@ pub fn parse(text: &str) -> Option<(Request, Vec<String>)> {
         url = format!("{url}{}{data}", if url.contains('?') { '&' } else { '?' });
     }
     r.url = url;
-    r.method = method.unwrap_or_else(|| (if head { "HEAD" } else if data.is_empty() || get { "GET" } else { "POST" }).to_owned());
-    if !data.is_empty() && !get {
+    let form_data = !r.form_data.is_empty() || !r.files.is_empty();
+    if form_data {
+        r.body_mode = BodyMode::Multipart;
+    } else if !r.file.is_empty() {
+        r.body_mode = BodyMode::File;
+    }
+    let sends = form_data || !r.file.is_empty() || (!data.is_empty() && !get);
+    r.method = method.unwrap_or_else(|| (if head { "HEAD" } else if sends { "POST" } else { "GET" }).to_owned());
+    if !data.is_empty() && !get && r.body_mode == BodyMode::None {
         let kind = r.headers.iter().find(|h| h.key.eq_ignore_ascii_case("content-type")).map(|h| h.value.to_ascii_lowercase());
         let looks_json = data.trim_start().starts_with(['{', '[']);
         r.body_mode = match kind.as_deref() {
@@ -210,10 +227,14 @@ mod tests {
     }
 
     #[test]
-    fn not_curl_or_no_address_is_none_and_form_fields_are_said() {
+    fn not_curl_or_no_address_is_none_and_form_data_and_files_come_in() {
         assert!(parse("https://x/a").is_none());
         assert!(parse("curl -H 'a: b'").is_none());
-        let (_, left_out) = parse("curl http://x -F a=1 -F f=@x.png").unwrap();
-        assert_eq!(left_out, ["form-data fields (-F)"]);
+        let (r, left_out) = parse("curl http://x -F a=1 -F 'f=@\"/tmp/x.png\";type=image/png' --form-string 'b=@not'").unwrap();
+        assert!(left_out.is_empty());
+        assert_eq!((r.method.as_str(), r.body_mode), ("POST", BodyMode::Multipart));
+        assert_eq!((r.form_data, r.files), (vec![Kv::new("a", "1"), Kv::new("b", "@not")], vec![Kv::new("f", "/tmp/x.png")]));
+        let (r, _) = parse("curl http://x --data-binary @/tmp/b.bin").unwrap();
+        assert_eq!((r.method.as_str(), r.body_mode, r.file.as_str()), ("POST", BodyMode::File, "/tmp/b.bin"));
     }
 }

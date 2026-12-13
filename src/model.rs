@@ -115,6 +115,49 @@ impl Collection {
     }
 }
 
+/// How a request is sent, as Postman's Settings tab has it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    /// 0 waits Portix's 30 s.
+    #[serde(default)]
+    pub timeout_ms: u32,
+    #[serde(default = "yes")]
+    pub follow_redirects: bool,
+    #[serde(default = "yes")]
+    pub verify_tls: bool,
+    /// http://host:port; empty sends direct.
+    #[serde(default)]
+    pub proxy: String,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings { timeout_ms: 0, follow_redirects: true, verify_tls: true, proxy: String::new() }
+    }
+}
+
+impl Settings {
+    pub fn plain(&self) -> bool {
+        *self == Settings::default()
+    }
+}
+
+/// A body that is not text: form-data's fields (name, text or path, whether a file) or a file's path.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Payload {
+    Parts(Vec<(String, String, bool)>),
+    File(String),
+}
+
+/// A request as it goes on the wire, variables filled in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wire {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub payload: Option<Payload>,
+}
+
 /// A key, a value, and whether it is sent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Kv {
@@ -189,6 +232,10 @@ pub enum BodyMode {
     Json,
     Text,
     Form,
+    /// multipart/form-data: text fields and files.
+    Multipart,
+    /// A file's bytes as they are.
+    File,
     Javascript,
     Html,
     Xml,
@@ -259,6 +306,17 @@ pub struct Request {
     /// For Form URL Encoded.
     #[serde(default)]
     pub form: Vec<Kv>,
+    /// form-data's text fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub form_data: Vec<Kv>,
+    /// form-data's files: the field's name, and the path of a file the user chose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Kv>,
+    /// binary's file: a path the user chose.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Settings::plain")]
+    pub settings: Settings,
     /// GraphQL's query, and its variables as JSON.
     #[serde(default)]
     pub query: String,
@@ -307,6 +365,10 @@ impl Request {
             body_mode: BodyMode::None,
             body: String::new(),
             form: Vec::new(),
+            form_data: Vec::new(),
+            files: Vec::new(),
+            file: String::new(),
+            settings: Settings::default(),
             query: String::new(),
             variables: String::new(),
             pre_script: String::new(),
@@ -356,13 +418,13 @@ impl Request {
             Auth::ApiKey { key, value } => Auth::ApiKey { key: f(key), value: f(value) },
             a => a.clone(),
         };
-        Request { url: f(&self.url), params_off: rows(&self.params_off), headers: rows(&self.headers), form: rows(&self.form), body: f(&self.body), query: f(&self.query), variables: f(&self.variables), auth, ..self.clone() }
+        Request { url: f(&self.url), params_off: rows(&self.params_off), headers: rows(&self.headers), form: rows(&self.form), form_data: rows(&self.form_data), files: rows(&self.files), body: f(&self.body), query: f(&self.query), variables: f(&self.variables), auth, ..self.clone() }
     }
 
     /// What goes on the wire, with `{{variables}}` of `c` filled in: the
     /// headers on, the auth header and a content type when the body has one
     /// and no header names it. `Err` names the variables with no value.
-    pub fn wire(&self, c: &Collection) -> Result<(String, Vec<(String, String)>, String), String> {
+    pub fn wire(&self, c: &Collection) -> Result<Wire, String> {
         let auth = if self.auth == Auth::Inherit { &c.auth } else { &self.auth };
         let mut headers: Vec<(String, String)> = self.headers.iter().filter(|h| h.on && !h.key.is_empty()).map(|h| (h.key.clone(), h.value.clone())).collect();
         let has = |headers: &[(String, String)], name: &str| headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(name));
@@ -370,22 +432,33 @@ impl Request {
             headers.push((n, v));
         }
         let graphql = self.kind == Kind::Graphql;
+        // form-data and binary bodies are made by Portix, which sets their Content-Type.
         let (body, kind) = if graphql { (format!("{}\n{}", self.query, self.variables), Some("application/json")) } else { match self.body_mode {
-            BodyMode::None => (String::new(), None),
+            BodyMode::None | BodyMode::Multipart | BodyMode::File => (String::new(), None),
             m @ (BodyMode::Json | BodyMode::Text | BodyMode::Javascript | BodyMode::Html | BodyMode::Xml) => (self.body.clone(), m.raw().map(|r| r.3)),
             BodyMode::Form => (self.form.iter().filter(|p| p.on).map(|p| format!("{}={}", encode(&p.key), encode(&p.value))).collect::<Vec<_>>().join("&"), Some("application/x-www-form-urlencoded")),
         } };
         if let Some(kind) = kind.filter(|_| !has(&headers, "content-type")) {
             headers.push(("Content-Type".into(), kind.into()));
         }
+        let texts: Vec<&Kv> = self.form_data.iter().filter(|p| p.on && !p.key.is_empty()).collect();
+        let files: Vec<&Kv> = self.files.iter().filter(|p| p.on && !p.value.is_empty()).collect();
+        let parts: String = if self.body_mode == BodyMode::Multipart && !graphql { texts.iter().map(|p| format!("{} {} ", p.key, p.value)).collect() } else { String::new() };
         let vars: Vec<(String, String)> = c.variables.iter().filter(|v| v.on).map(|v| (v.key.clone(), v.value.clone())).collect();
-        let all = format!("{} {} {}", self.url, headers.iter().map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(" "), body);
+        let all = format!("{} {} {} {parts}", self.url, headers.iter().map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(" "), body);
         let missing = unknown(&all, &vars);
         if !missing.is_empty() {
             return Err(format!("No value for {}. Add it to the collection's or environment's variables.", missing.iter().map(|k| format!("{{{{{k}}}}}")).collect::<Vec<_>>().join(", ")));
         }
+        let payload = match self.body_mode {
+            _ if graphql => None,
+            BodyMode::Multipart => Some(Payload::Parts(texts.iter().map(|p| (fill(&p.key, &vars), fill(&p.value, &vars), false)).chain(files.iter().map(|p| (fill(&p.key, &vars), p.value.clone(), true))).collect())),
+            BodyMode::File if self.file.is_empty() => return Err("Choose a file to send, in the Body tab.".into()),
+            BodyMode::File => Some(Payload::File(self.file.clone())),
+            _ => None,
+        };
         let body = if graphql { graphql_body(&fill(&self.query, &vars), &fill(&self.variables, &vars))? } else { fill(&body, &vars) };
-        Ok((fill(&self.url, &vars), headers.into_iter().map(|(n, v)| (fill(&n, &vars), fill(&v, &vars))).collect(), body))
+        Ok(Wire { url: fill(&self.url, &vars), headers: headers.into_iter().map(|(n, v)| (fill(&n, &vars), fill(&v, &vars))).collect(), body, payload })
     }
 }
 
@@ -616,6 +689,12 @@ pub fn natural(label: &str) -> Vec<(u64, String)> {
 }
 
 
+/// The last part of a path: what the UI and the console show of a file
+/// chosen, as its folders name the user.
+pub fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
 /// An address as History shows it: the path and query first, as they tell
 /// requests apart in a narrow list, then the host.
 pub fn short(url: &str) -> String {
@@ -659,7 +738,7 @@ mod tests {
         r.url = "http://x/graphql".into();
         r.query = "query($id: ID!) { user(id: $id) { name } }".into();
         r.variables = r#"{"id": "{{id}}"}"#.into();
-        let (url, headers, body) = r.wire(&c).unwrap();
+        let Wire { url, headers, body, .. } = r.wire(&c).unwrap();
         assert_eq!(url, "http://x/graphql");
         assert!(headers.contains(&("Content-Type".into(), "application/json".into())));
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -681,7 +760,7 @@ mod tests {
         let mut dev = Environment { name: "Dev".into(), variables: vec![Kv::new("base", "http://dev"), Kv { on: false, ..Kv::new("v", "off") }] };
         assert_eq!(c.resolved(None).variables, c.variables);
         assert_eq!(c.resolved(Some(&dev)).variables, vec![Kv::new("v", "1"), Kv::new("base", "http://dev")]);
-        let (url, ..) = Request { url: "{{base}}/u".into(), ..Request::new("r") }.wire(&c.resolved(Some(&dev))).unwrap();
+        let Wire { url, .. } = Request { url: "{{base}}/u".into(), ..Request::new("r") }.wire(&c.resolved(Some(&dev))).unwrap();
         assert_eq!(url, "http://dev/u");
         c.take_back(Some(&mut dev), vec![Kv::new("v", "2"), Kv::new("base", "http://dev2"), Kv::new("token", "t")]);
         assert_eq!(c.variables, vec![Kv::new("base", "http://x"), Kv::new("v", "2")]);
@@ -718,13 +797,13 @@ mod tests {
     fn the_wire_fills_variables_adds_auth_and_a_content_type() {
         let c = Collection { variables: vec![Kv::new("base", "http://x.test"), Kv::new("t", "abc")], auth: Auth::Bearer { token: "{{t}}".into() }, ..Default::default() };
         let r = Request { method: "POST".into(), url: "{{base}}/u".into(), headers: vec![Kv::new("Accept", "*/*"), Kv { on: false, ..Kv::new("X-Off", "1") }], body_mode: BodyMode::Json, body: "{}".into(), ..Request::new("r") };
-        let (url, headers, body) = r.wire(&c).unwrap();
+        let Wire { url, headers, body, .. } = r.wire(&c).unwrap();
         assert_eq!(url, "http://x.test/u");
         assert_eq!(headers, vec![("Accept".into(), "*/*".into()), ("Authorization".into(), "Bearer abc".into()), ("Content-Type".into(), "application/json".into())]);
         assert_eq!(body, "{}");
 
         let form = Request { body_mode: BodyMode::Form, form: vec![Kv::new("user", "a b"), Kv::new("pw", "x&y")], auth: Auth::None, ..Request::new("f") };
-        let (_, headers, body) = form.wire(&c).unwrap();
+        let Wire { headers, body, .. } = form.wire(&c).unwrap();
         assert_eq!(body, "user=a+b&pw=x%26y");
         assert_eq!(headers, vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())], "no auth sends none");
 
@@ -777,5 +856,19 @@ mod tests {
         assert!(!c.has_credentials());
         c.variables = vec![Kv::new("token", "t")];
         assert!(c.has_credentials());
+    }
+
+    #[test]
+    fn form_data_and_a_file_go_as_a_payload_with_variables_filled() {
+        let c = Collection { variables: vec![Kv::new("who", "ann")], ..Collection::default() };
+        let r = Request { method: "POST".into(), url: "http://h/up".into(), body_mode: BodyMode::Multipart, form_data: vec![Kv::new("name", "{{who}}"), Kv { on: false, ..Kv::new("off", "x") }], files: vec![Kv::new("doc", "/tmp/a.pdf")], auth: Auth::None, ..Request::new("u") };
+        let w = r.wire(&c).unwrap();
+        assert_eq!(w.payload, Some(Payload::Parts(vec![("name".into(), "ann".into(), false), ("doc".into(), "/tmp/a.pdf".into(), true)])));
+        assert!(w.body.is_empty() && !w.headers.iter().any(|(n, _)| n == "Content-Type"));
+        let missing = Request { form_data: vec![Kv::new("k", "{{nope}}")], ..r.clone() };
+        assert!(missing.wire(&c).unwrap_err().contains("{{nope}}"));
+        let binary = Request { body_mode: BodyMode::File, ..r.clone() };
+        assert!(binary.wire(&c).unwrap_err().starts_with("Choose a file"));
+        assert_eq!(Request { file: "/tmp/b.bin".into(), ..binary }.wire(&c).unwrap().payload, Some(Payload::File("/tmp/b.bin".into())));
     }
 }
