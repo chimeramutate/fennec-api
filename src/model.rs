@@ -43,6 +43,40 @@ pub struct Environment {
 }
 
 impl Collection {
+    /// How many scripts it holds: its own, its folders' and its requests'.
+    pub fn script_places(&self) -> [usize; 3] {
+        let count = |pairs: &mut dyn Iterator<Item = [&String; 2]>| pairs.flatten().filter(|s| !s.trim().is_empty()).count();
+        [
+            count(&mut std::iter::once([&self.pre_script, &self.post_script])),
+            count(&mut self.folders.iter().map(|f| [&f.pre_script, &f.post_script])),
+            count(&mut self.requests.iter().map(|r| [&r.pre_script, &r.post_script])),
+        ]
+    }
+
+    pub fn script_count(&self) -> usize {
+        self.script_places().iter().sum()
+    }
+
+    /// Takes every script out, keeping the requests.
+    pub fn drop_scripts(&mut self) {
+        let all = std::iter::once([&mut self.pre_script, &mut self.post_script])
+            .chain(self.folders.iter_mut().map(|f| [&mut f.pre_script, &mut f.post_script]))
+            .chain(self.requests.iter_mut().map(|r| [&mut r.pre_script, &mut r.post_script]));
+        all.flatten().for_each(String::clear);
+    }
+
+    /// Whether an export would carry a token, password or key: in an auth, or
+    /// as a variable's value, where tokens are usually kept.
+    pub fn has_credentials(&self) -> bool {
+        let filled = |a: &Auth| match a {
+            Auth::Bearer { token } => !token.is_empty(),
+            Auth::Basic { username, password } => !username.is_empty() || !password.is_empty(),
+            Auth::ApiKey { value, .. } => !value.is_empty(),
+            Auth::Inherit | Auth::None => false,
+        };
+        filled(&self.auth) || self.requests.iter().any(|r| filled(&r.auth)) || self.variables.iter().any(|v| !v.value.is_empty())
+    }
+
     /// The scripts `r` runs, in Postman's order: the collection's, its
     /// folders' from the outermost in, then its own.
     pub fn scripts<'a>(&'a self, r: &'a Request, post: bool) -> Vec<&'a str> {
@@ -681,5 +715,23 @@ mod tests {
         let r = Request { folder: vec!["A".into(), "B".into()], pre_script: "r".into(), post_script: "r!".into(), ..Request::new("r") };
         assert_eq!(c.scripts(&r, false), ["c", "a", "b", "r"]);
         assert_eq!(c.scripts(&r, true), ["c!", "a!", "b!", "r!"]);
+    }
+
+    #[test]
+    fn scripts_are_counted_and_dropped_and_credentials_found() {
+        let mut r = Request::new("a");
+        r.pre_script = "pm.sendRequest('http://x')".into();
+        let mut c = Collection { post_script: "x".into(), folders: vec![Folder { path: vec!["f".into()], pre_script: " ".into(), post_script: "y".into() }], requests: vec![r], ..Default::default() };
+        assert_eq!(c.script_places(), [1, 1, 1]);
+        assert_eq!(c.script_count(), 3);
+        c.drop_scripts();
+        assert_eq!(c.script_count(), 0);
+        assert!(!c.has_credentials());
+        c.requests[0].auth = Auth::Basic { username: String::new(), password: "p".into() };
+        assert!(c.has_credentials());
+        c.requests[0].auth = Auth::Bearer { token: String::new() };
+        assert!(!c.has_credentials());
+        c.variables = vec![Kv::new("token", "t")];
+        assert!(c.has_credentials());
     }
 }
