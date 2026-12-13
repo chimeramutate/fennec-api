@@ -15,11 +15,16 @@ mod glue {
     use portix_extension::guest::{Guest, export_extension};
     use portix_extension::ui::{Direction, Field, Hover, Key, Node, Pair, Pick, Place, Row, Status, Style, Tab, TextSize, TextStyle, Token, TreeItem};
 
-    use crate::model::{self, Auth, BodyMode, Collection, Kind, Kv, Request};
+    use crate::model::{self, Auth, BodyMode, Collection, Environment, Kind, Kv, Request};
     use crate::{postman, script};
 
     /// The private file of each collection, in the order shown.
     const KEY: &str = "collections";
+    /// The environment picker's choice for none.
+    const NO_ENV: &str = "No env";
+    /// The environments' private file, and the name of the one in use.
+    const ENVS: &str = "environments.json";
+    const ENV: &str = "environment";
     /// Where the response goes, as last moved: "below" the request, or beside it.
     const PLACE: &str = "response-place";
     /// The most of an answer's body shown; the rest is cut.
@@ -43,6 +48,7 @@ mod glue {
     enum Open {
         Request(usize, usize),
         Settings(usize),
+        Environment(usize),
         /// A request from the tab strip's +, in no collection until it is saved.
         Draft(usize),
     }
@@ -89,6 +95,15 @@ mod glue {
         clip: Option<Clip>,
         /// The Scripts tab's script: pre or post.
         script_phase: &'static str,
+        environments: Vec<Environment>,
+        /// The name of the one in use; empty for none.
+        environment: String,
+        /// The environment asked about before it is deleted.
+        dropping_env: Option<usize>,
+        /// The + menu's Request shows its kinds.
+        requesting: bool,
+        /// The sidebar's Collections and Environments sections that are closed.
+        folded: [bool; 2],
     }
 
     /// A small square button holding one icon, with a tooltip.
@@ -157,39 +172,47 @@ mod glue {
         }
     }
 
-    /// The sidebar's heading: "Collections", a + for a new request and an import button; the + shows its choices below.
-    fn side_head(adding: bool) -> Node {
+    /// A sidebar section's heading, like Postman's: a caret and its name in
+    /// capitals on a line that opens and closes it.
+    fn section(id: &str, label: &str, open: bool) -> Node {
+        let style = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., padding_x: 6., padding_y: 8., radius: 4., hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() };
+        let caret = Node::Label { text: if open { "\u{25be}" } else { "\u{25b8}" }.into(), style: Style { width: Some(10.), text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] };
+        let name = Node::Label { text: label.to_uppercase(), style: Style { text_size: Some(TextSize::Sm), bold: true, ..Style::default() }, marks: vec![] };
+        bx(style, vec![caret, name], Some(id), "")
+    }
+
+    /// A thin line between sections.
+    fn rule() -> Node {
+        bx(Style { height: Some(1.), full_width: true, background: Some(Token::Border), ..Style::default() }, vec![], None, "")
+    }
+
+    /// The sidebar's top: a + for something new and an import button. The +
+    /// shows a menu as Postman's does: Request, whose kinds open under it, Collection and Environment.
+    fn side_head(adding: bool, requesting: bool) -> Node {
         let row = Style { direction: Direction::Row, align: Some(Place::Center), ..Style::default() };
-        let head = Node::Box {
-            style: Style { justify: Some(Place::Between), padding_x: 4., ..row.clone() },
-            children: vec![
-                Node::Label { text: "Collections".into(), style: Style { text_size: Some(TextSize::Sm), bold: true, text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] },
-                Node::Box {
-                    style: Style { gap: 2., ..row.clone() },
-                    children: vec![icon_button("new-menu", "add", "New request", None), icon_button("import", "download", "Import a Postman collection", Some(Pick::Text))],
-                    click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None,
-                },
-            ],
-            click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None,
+        let line = Style { gap: 8., padding_x: 6., padding_y: 4., radius: 4., hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..row.clone() };
+        let text = |label: &str| Node::Label { text: label.into(), style: Style { text_size: Some(TextSize::Sm), grow: true, ..Style::default() }, marks: vec![] };
+        let item = |id: &str, icon: &str, label: &str, more: Option<&str>| {
+            let icon = Node::Icon { name: icon.into(), color: Some(Token::Muted), size: Some(14.) };
+            let more = more.map(|m| Node::Icon { name: m.into(), color: Some(Token::Muted), size: Some(14.) });
+            bx(line.clone(), [icon, text(label)].into_iter().chain(more).collect(), Some(id), "")
         };
-        if !adding {
-            return head;
+        // A request's kinds, under Request and set in from it.
+        let kind = |id: &str, tag: &str, tone: Token, label: &str| {
+            let tag = Node::Label { text: tag.into(), style: Style { width: Some(32.), text_size: Some(TextSize::Xs), bold: true, mono: true, text_color: Some(tone), ..Style::default() }, marks: vec![] };
+            bx(Style { padding_x: 28., ..line.clone() }, vec![tag, text(label)], Some(id), "")
+        };
+        let mut add = vec![icon_button("new-menu", "add", "New", None)];
+        if adding {
+            let mut items = vec![item("new-request-menu", "sync_alt", "Request", Some(if requesting { "arrow_drop_up" } else { "arrow_drop_down" }))];
+            if requesting {
+                items.extend([kind("new-http", "HTTP", Token::Accent, "HTTP"), kind("new-graphql", "GQL", Token::Amber, "GraphQL")]);
+            }
+            items.extend([item("new-collection", "folder", "Collection", None), item("env-add", "layers", "Environment", None)]);
+            // It hangs from the + toward the page, as Postman's does, so the list stays in view.
+            add.push(bx(Style { padding_x: 4., padding_y: 4., absolute: true, top: Some(30.), left: Some(0.), width: Some(168.), float: true, background: Some(Token::SurfaceCard), border: Some(Token::Border), radius: 6., ..Style::default() }, items, None, ""));
         }
-        let item = |id: &str, tag: &str, tone: Token, label: &str| Node::Box {
-            style: Style { gap: 10., padding_x: 8., padding_y: 6., radius: 4., hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..row.clone() },
-            children: vec![
-                Node::Label { text: tag.into(), style: Style { width: Some(36.), text_size: Some(TextSize::Xs), bold: true, mono: true, text_color: Some(tone), ..Style::default() }, marks: vec![] },
-                Node::Label { text: label.into(), style: Style { text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] },
-            ],
-            click: Some(id.into()), value: String::new(), copy: None, tip: None, keys: vec![], pick: None,
-        };
-        let menu = Node::Box {
-            style: Style { padding_x: 4., padding_y: 4., absolute: true, top: Some(34.), left: Some(0.), right: Some(0.), float: true, background: Some(Token::SurfaceCard), border: Some(Token::Border), radius: 6., ..Style::default() },
-            children: vec![item("new-http", "HTTP", Token::Accent, "HTTP request"), item("new-graphql", "GQL", Token::Amber, "GraphQL request")],
-            click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None,
-        };
-        // The menu hangs over the list instead of pushing it down.
-        Node::Box { style: Style::default(), children: vec![head, menu], click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None }
+        bx(Style { justify: Some(Place::End), gap: 2., padding_y: 4., ..row }, vec![bx(Style::default(), add, None, ""), icon_button("import", "download", "Import a Postman collection", Some(Pick::Text))], None, "")
     }
 
     thread_local! {
@@ -212,6 +235,11 @@ mod glue {
             collection_tab: "overview",
             script_phase: "pre",
             clip: None,
+            environments: Vec::new(),
+            environment: String::new(),
+            dropping_env: None,
+            requesting: false,
+            folded: [false; 2],
         });
     }
 
@@ -375,6 +403,8 @@ mod glue {
         fn load(&mut self) {
             self.loaded = true;
             self.below = storage::get(PLACE).as_deref() == Some("below");
+            self.environments = files::read(ENVS).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            self.environment = storage::get(ENV).unwrap_or_default();
             let names: Vec<String> = serde_json::from_str(&storage::get(KEY).unwrap_or_default()).unwrap_or_default();
             self.collections = names
                 .into_iter()
@@ -395,6 +425,18 @@ mod glue {
             if let Err(e) = wrote {
                 self.notice = Some((format!("Could not save: {e}"), true));
             }
+        }
+
+        /// Writes the environments and which is in use; a failure is said.
+        fn save_envs(&mut self) {
+            let wrote = files::write(ENVS, &serde_json::to_string(&self.environments).unwrap_or_default()).and_then(|_| storage::set(ENV, &self.environment));
+            if let Err(e) = wrote {
+                self.notice = Some((format!("Could not save: {e}"), true));
+            }
+        }
+
+        fn env(&self) -> Option<&Environment> {
+            self.environments.iter().find(|e| e.name == self.environment)
         }
 
         fn save_list(&self) -> Result<(), String> {
@@ -419,7 +461,7 @@ mod glue {
             let (c, ri) = match open {
                 Open::Request(ci, ri) => (&self.collections.get(ci)?.1, ri),
                 Open::Draft(i) => (&self.drafts, i),
-                Open::Settings(_) => return None,
+                Open::Settings(_) | Open::Environment(_) => return None,
             };
             Some((c, c.requests.get(ri)?))
         }
@@ -487,7 +529,7 @@ mod glue {
         fn collection_index(&self) -> Option<usize> {
             match self.current()? {
                 Open::Request(ci, _) | Open::Settings(ci) => Some(ci),
-                Open::Draft(_) => None,
+                Open::Draft(_) | Open::Environment(_) => None,
             }
         }
 
@@ -609,14 +651,22 @@ mod glue {
             let Some((c, r)) = self.request(open) else { return };
             // Without scripts, a request goes as it always has.
             let scripted = [&c.pre_script, &c.post_script, &r.pre_script, &r.post_script].iter().any(|s| !s.trim().is_empty());
-            let (answer, variables) = if scripted { scripted_send(c, r) } else { (fetch(c, r), None) };
-            match (variables, open) {
-                (Some(v), Open::Request(ci, _)) => {
-                    self.collections[ci].1.variables = v;
+            let c = c.resolved(self.env());
+            let (answer, variables) = if scripted { scripted_send(&c, r) } else { (fetch(&c, r), None) };
+            if let Some(v) = variables {
+                let name = self.environment.clone();
+                let env = self.environments.iter_mut().find(|e| e.name == name);
+                let had_env = env.is_some();
+                match open {
+                    Open::Request(ci, _) => self.collections[ci].1.take_back(env, v),
+                    _ => self.drafts.take_back(env, v),
+                }
+                if let Open::Request(ci, _) = open {
                     self.save(ci);
                 }
-                (Some(v), Open::Draft(_)) => self.drafts.variables = v,
-                _ => {}
+                if had_env {
+                    self.save_envs();
+                }
             }
             if let Some(i) = self.active {
                 self.tabs[i].1 = Some(answer);
@@ -660,8 +710,10 @@ mod glue {
         }
 
         fn view(&self) -> Node {
-            let mut side = vec![side_head(self.adding)];
-            if self.collections.is_empty() {
+            // One column with no gaps, so the sections sit close as Postman's do.
+            let mut side = vec![side_head(self.adding, self.requesting), section("side-collections", "Collections", !self.folded[0])];
+            if self.folded[0] {
+            } else if self.collections.is_empty() {
                 side.push(Node::text("No collections yet.", TextStyle::Muted));
             } else {
                 let items = self
@@ -685,10 +737,27 @@ mod glue {
                 let selected = self.current().map(|o| match o {
                     Open::Request(ci, ri) => format!("{ci}/{ri}"),
                     Open::Settings(ci) => format!("c{ci}"),
-                    Open::Draft(_) => String::new(),
+                    Open::Draft(_) | Open::Environment(_) => String::new(),
                 });
                 side.push(Node::Tree { id: "tree".into(), items, selected });
             }
+            side.push(rule());
+            side.push(section("side-environments", "Environments", !self.folded[1]));
+            if !self.folded[1] {
+                if self.environments.is_empty() {
+                    side.push(Node::text("No environments yet. One holds variables such as a base URL for Dev or Prod.", TextStyle::Muted));
+                }
+                for (i, e) in self.environments.iter().enumerate() {
+                    let open = self.current() == Some(Open::Environment(i));
+                    let style = Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Between), padding_x: 22., padding_y: 6., radius: 4., background: open.then_some(Token::Selected), hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() };
+                    let name = Node::Label { text: e.name.clone(), style: Style { text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] };
+                    // The one in use has a tick, as Postman's has.
+                    let used = (e.name == self.environment).then(|| Node::Icon { name: "check".into(), color: Some(Token::Accent), size: Some(14.) });
+                    side.push(bx(style, std::iter::once(name).chain(used).collect(), Some("env-open"), &i.to_string()));
+                }
+            }
+            side.push(rule());
+            let side = vec![bx(Style { full_width: true, ..Style::default() }, side, None, "")];
             let mut main = Vec::new();
             if let Some((text, error)) = &self.notice {
                 main.push(Node::text(text.clone(), if *error { TextStyle::Error } else { TextStyle::Muted }));
@@ -705,6 +774,7 @@ mod glue {
                             (Open::Draft(_), Some((_, r))) if *r != Request::new(&r.name) => format!("{}  {}  \u{2022}", tag(r).0, r.name),
                             (_, Some((_, r))) => format!("{}  {}", tag(r).0, r.name),
                             (Open::Settings(ci), _) => self.collections.get(*ci).map_or(String::new(), |(_, c)| c.name.clone()),
+                            (Open::Environment(i), _) => self.environments.get(*i).map_or(String::new(), |e| e.name.clone()),
                             _ => String::new(),
                         },
                     })
@@ -713,6 +783,13 @@ mod glue {
             }
             match self.current() {
                 Some(Open::Settings(ci)) if ci < self.collections.len() => self.settings_page(&mut main, &self.collections[ci].1),
+                Some(Open::Environment(i)) if i < self.environments.len() => {
+                    let e = &self.environments[i];
+                    main.push(live("env", vec![field("name", "Name", &e.name)]));
+                    main.push(Node::text("Pick it beside Send: its variables go over the collection's.", TextStyle::Muted));
+                    main.push(pairs("env-vars", &e.variables, "Variable"));
+                    main.push(Node::row(vec![Node::Button { id: "env-drop-ask".into(), label: "Delete environment".into(), primary: false }]));
+                }
                 Some(open) if self.request(open).is_some() => {
                     let (c, r) = self.request(open).unwrap_or_else(|| unreachable!());
                     let answer = self.active.and_then(|i| self.tabs[i].1.as_ref());
@@ -735,6 +812,9 @@ mod glue {
                     text: "Its requests and variables are removed from Portix. Export it first to keep a copy.".into(),
                     confirm: "Delete".into(),
                 });
+            }
+            if let Some(e) = self.dropping_env.and_then(|i| self.environments.get(i)) {
+                main.push(Node::Confirm { id: "env-drop".into(), title: format!("Delete {}?", e.name), text: "Its variables are removed from Portix.".into(), confirm: "Delete".into() });
             }
             if let Some((c, r)) = self.dropping_request.and_then(|(ci, ri)| self.request(Open::Request(ci, ri))) {
                 main.push(Node::Confirm {
@@ -840,7 +920,11 @@ mod glue {
 
         fn request_page(&self, main: &mut Vec<Node>, c: &Collection, r: &Request, answer: Option<&Result<Answer, String>>) {
             // `{{name}}` in the fields below shows in colour, its value on hover.
-            main.push(Node::Variables { values: c.variables.iter().map(|v| Pair { key: v.key.clone(), value: v.value.clone(), on: v.on }).collect(), scope: "Collection".into(), change: Some("variable".into()) });
+            let shown = |vars: &[Kv]| vars.iter().map(|v| Pair { key: v.key.clone(), value: v.value.clone(), on: v.on }).collect();
+            main.push(Node::Variables { values: shown(&c.variables), scope: "Collection".into(), change: Some("variable".into()) });
+            if let Some(e) = self.env() {
+                main.push(Node::Variables { values: shown(&e.variables), scope: e.name.clone(), change: Some("variable".into()) });
+            }
             // The address bar: method, url, Send. The tab names the request; Rename edits it.
             let method = if r.kind == Kind::Graphql {
                 Node::text("POST", TextStyle::Mono)
@@ -856,7 +940,14 @@ mod glue {
                     inline: true,
                     change: Some("url".into()),
                 },
-            ]));
+            ]
+            .into_iter()
+            .chain((!self.environments.is_empty()).then(|| {
+                let options = std::iter::once(NO_ENV.to_owned()).chain(self.environments.iter().map(|e| e.name.clone())).collect();
+                let selected = if self.env().is_none() { NO_ENV.to_owned() } else { self.environment.clone() };
+                Node::Select { id: "environment".into(), label: String::new(), options, selected: Some(selected) }
+            }))
+            .collect()));
             let count = |label: &str, n: usize| if n == 0 { label.to_owned() } else { format!("{label} ({n})") };
             let params = r.params();
             let tab = if request_tabs(r.kind).contains(&self.tab) { self.tab } else { request_tabs(r.kind)[0] };
@@ -1041,10 +1132,24 @@ mod glue {
                 Auth::ApiKey { .. } => Auth::ApiKey { key: text("key"), value: text("value") },
                 a => a.clone(),
             };
-            self.adding = id == "new-menu" && !self.adding;
+            // Request opens its kinds and keeps the menu up; anything else closes it.
+            self.requesting = id == "new-request-menu" && !self.requesting;
+            self.adding = match id {
+                "new-menu" => !self.adding,
+                "new-request-menu" => true,
+                _ => false,
+            };
             self.picking_lang = id == "lang-menu" && !self.picking_lang;
             match id {
-                "new-menu" | "lang-menu" => {}
+                "new-menu" | "new-request-menu" | "lang-menu" => {}
+                "new-collection" => {
+                    let names: Vec<String> = self.collections.iter().map(|(_, c)| c.name.clone()).collect();
+                    let name = std::iter::once("New Collection".to_owned()).chain((2..).map(|n| format!("New Collection {n}"))).find(|n| !names.contains(n)).unwrap_or_default();
+                    let ci = self.add(Collection { name, auth: Auth::None, ..Default::default() });
+                    self.folded[0] = false;
+                    self.collection_tab = "overview";
+                    self.open(Open::Settings(ci));
+                }
                 "collection-tab" => self.collection_tab = ["overview", "auth", "variables", "scripts"].into_iter().find(|t| *t == value).unwrap_or("overview"),
                 "new-http" => self.new_request(Kind::Http),
                 "open-add" => {
@@ -1243,15 +1348,65 @@ mod glue {
                 "variable" => {
                     let (key, value) = (text("key"), text("value"));
                     let set = |vars: &mut Vec<Kv>| vars.iter_mut().filter(|v| v.key == key).for_each(|v| v.value = value.clone());
-                    match self.current() {
-                        Some(Open::Draft(_)) => set(&mut self.drafts.variables),
-                        _ => self.edit_collection(|c| set(&mut c.variables)),
+                    let name = self.environment.clone();
+                    if let Some(e) = self.environments.iter_mut().find(|e| e.name == name && e.variables.iter().any(|v| v.on && v.key == key)) {
+                        set(&mut e.variables);
+                        self.save_envs();
+                    } else if let Some(Open::Draft(_)) = self.current() {
+                        set(&mut self.drafts.variables);
+                    } else {
+                        self.edit_collection(|c| set(&mut c.variables));
                     }
                 }
                 "collection-auth" => self.edit_collection(|c| c.auth = Auth::from_label(value)),
                 "collection-auth-edit" => self.edit_collection(|c| c.auth = auth_from(&c.auth)),
                 "export" => self.notice = Some((format!("Exported to {value}."), false)),
                 "drop-ask" => self.dropping = self.collection_index(),
+                "side-collections" => self.folded[0] = !self.folded[0],
+                "side-environments" => self.folded[1] = !self.folded[1],
+                "environment" => {
+                    self.environment = if value == NO_ENV { String::new() } else { value.to_owned() };
+                    self.save_envs();
+                }
+                "env-add" => {
+                    let name = (1..).map(|n| format!("Environment {n}")).find(|n| !self.environments.iter().any(|e| e.name == *n)).unwrap_or_default();
+                    self.environments.push(Environment { name, variables: vec![] });
+                    self.folded[1] = false;
+                    self.save_envs();
+                    self.open(Open::Environment(self.environments.len() - 1));
+                }
+                "env-open" => {
+                    if let Some(i) = value.parse().ok().filter(|i| *i < self.environments.len()) {
+                        self.open(Open::Environment(i));
+                    }
+                }
+                "env" | "env-vars" => {
+                    let Some(Open::Environment(i)) = self.current() else { return };
+                    let Some(e) = self.environments.get_mut(i) else { return };
+                    if id == "env-vars" {
+                        e.variables = rows();
+                    } else {
+                        let name = text("name");
+                        if self.environment == e.name {
+                            self.environment = name.clone();
+                        }
+                        e.name = name;
+                    }
+                    self.save_envs();
+                }
+                "env-drop-ask" => self.dropping_env = self.current().and_then(|o| if let Open::Environment(i) = o { Some(i) } else { None }),
+                "env-drop" => {
+                    if let (Some(i), "yes") = (self.dropping_env.take().filter(|i| *i < self.environments.len()), value) {
+                        if self.environments.remove(i).name == self.environment {
+                            self.environment.clear();
+                        }
+                        self.forget(|o| o == Open::Environment(i), |o| match o {
+                            Open::Environment(j) if j > i => Open::Environment(j - 1),
+                            o => o,
+                        });
+                        self.save_envs();
+                    }
+                }
                 "drop" => {
                     if let (Some(ci), "yes") = (self.dropping.take(), value) {
                         self.drop_collection(ci);
