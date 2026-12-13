@@ -235,6 +235,28 @@ pub struct Request {
     pub pre_script: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub post_script: String,
+    /// Responses kept with it, as Postman's examples are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<Example>,
+}
+
+/// A response saved with the request that got it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Example {
+    pub name: String,
+    /// The request as it went.
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: Vec<Kv>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    /// What came back.
+    pub status: u16,
+    #[serde(default)]
+    pub response_headers: Vec<Kv>,
+    #[serde(default)]
+    pub response: String,
 }
 
 impl Request {
@@ -255,6 +277,7 @@ impl Request {
             variables: String::new(),
             pre_script: String::new(),
             post_script: String::new(),
+            examples: Vec::new(),
         }
     }
 

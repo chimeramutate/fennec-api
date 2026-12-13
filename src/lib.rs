@@ -50,6 +50,8 @@ mod glue {
         Settings(usize),
         /// A folder's scripts: collection, then its index in `folders`.
         Folder(usize, usize),
+        /// A saved response: collection, request, then its index in `examples`.
+        Example(usize, usize, usize),
         Environment(usize),
         /// A request from the tab strip's +, in no collection until it is saved.
         Draft(usize),
@@ -91,6 +93,7 @@ mod glue {
         saving: Option<Saving>,
         /// The raw body's languages are showing.
         picking_lang: bool,
+        picking_status: bool,
         /// The collection page's tab: overview, auth, variables or scripts.
         collection_tab: &'static str,
         /// A copied request, collection or folder.
@@ -142,6 +145,16 @@ mod glue {
     }
 
     /// The raw body's language as a link with a caret, as Postman shows it beside the radios.
+    /// The colour of a status's class.
+    fn tone(status: u16) -> Token {
+        match status {
+            100..=199 => Token::Muted,
+            200..=299 => Token::Accent,
+            300..=399 => Token::Amber,
+            _ => Token::Danger,
+        }
+    }
+
     fn lang_picker(lang: &str) -> Node {
         Node::Box {
             style: Style { direction: Direction::Row, align: Some(Place::Center), gap: 2., padding_x: 6., padding_y: 4., radius: 5., text_color: Some(Token::Accent), text_size: Some(TextSize::Sm), bold: true, hover: Some(Hover { background: Some(Token::SurfaceCard), text_color: None }), ..Style::default() },
@@ -253,6 +266,7 @@ mod glue {
             drafts: Collection { name: "Unsaved".into(), auth: Auth::None, ..Default::default() },
             saving: None,
             picking_lang: false,
+            picking_status: false,
             collection_tab: "overview",
             script_phase: "pre",
             clip: None,
@@ -441,6 +455,7 @@ mod glue {
     enum Item {
         Collection(usize),
         Folder(usize, Vec<String>),
+        Example(usize, usize, usize),
         Request(usize, usize),
     }
 
@@ -506,7 +521,7 @@ mod glue {
             let (c, ri) = match open {
                 Open::Request(ci, ri) => (&self.collections.get(ci)?.1, ri),
                 Open::Draft(i) => (&self.drafts, i),
-                Open::Settings(_) | Open::Folder(..) | Open::Environment(_) => return None,
+                Open::Settings(_) | Open::Folder(..) | Open::Example(..) | Open::Environment(_) => return None,
             };
             Some((c, c.requests.get(ri)?))
         }
@@ -573,7 +588,7 @@ mod glue {
         /// The collection of the open tab.
         fn collection_index(&self) -> Option<usize> {
             match self.current()? {
-                Open::Request(ci, _) | Open::Settings(ci) | Open::Folder(ci, _) => Some(ci),
+                Open::Request(ci, _) | Open::Settings(ci) | Open::Folder(ci, _) | Open::Example(ci, ..) => Some(ci),
                 Open::Draft(_) | Open::Environment(_) => None,
             }
         }
@@ -624,7 +639,7 @@ mod glue {
                 Some(Item::Collection(ci)) => (ci, Vec::new()),
                 Some(Item::Folder(ci, path)) => (ci, path),
                 Some(Item::Request(ci, ri)) => (ci, self.collections[ci].1.requests[ri].folder.clone()),
-                None => return,
+                Some(Item::Example(..)) | None => return,
             };
             match self.item(item) {
                 Some(Item::Request(ci, ri)) if ci == tci => {
@@ -677,10 +692,15 @@ mod glue {
             }
             let mut parts = id.splitn(3, '/');
             let ci = parts.next()?.parse().ok().filter(|ci| ci_ok(*ci))?;
+            let request = |ri: &str| ri.parse().ok().filter(|ri| *ri < self.collections[ci].1.requests.len());
             match (parts.next()?, parts.next()) {
                 ("f", Some(path)) => Some(Item::Folder(ci, path.split('/').map(str::to_owned).collect())),
-                (ri, None) => ri.parse().ok().filter(|ri| *ri < self.collections[ci].1.requests.len()).map(|ri| Item::Request(ci, ri)),
-                _ => None,
+                (ri, None) => request(ri).map(|ri| Item::Request(ci, ri)),
+                (ri, Some(e)) => {
+                    let ri = request(ri)?;
+                    let ei = e.strip_prefix('e')?.parse().ok().filter(|ei| *ei < self.collections[ci].1.requests[ri].examples.len())?;
+                    Some(Item::Example(ci, ri, ei))
+                }
             }
         }
 
@@ -746,9 +766,10 @@ mod glue {
             }
             let name = self.collections[ci].1.requests.remove(ri).name;
             self.forget(
-                |o| o == Open::Request(ci, ri),
+                |o| matches!(o, Open::Request(c, r) | Open::Example(c, r, _) if c == ci && r == ri),
                 |o| match o {
                     Open::Request(c, r) if c == ci && r > ri => Open::Request(c, r - 1),
+                    Open::Example(c, r, e) if c == ci && r > ri => Open::Example(c, r - 1, e),
                     o => o,
                 },
             );
@@ -763,9 +784,10 @@ mod glue {
             let (file, c) = self.collections.remove(ci);
             let _ = files::remove(&file);
             self.forget(
-                |o| matches!(o, Open::Request(c, _) | Open::Settings(c) | Open::Folder(c, _) if c == ci),
+                |o| matches!(o, Open::Request(c, _) | Open::Settings(c) | Open::Folder(c, _) | Open::Example(c, ..) if c == ci),
                 |o| match o {
                     Open::Request(c, r) if c > ci => Open::Request(c - 1, r),
+                    Open::Example(c, r, e) if c > ci => Open::Example(c - 1, r, e),
                     Open::Settings(c) if c > ci => Open::Settings(c - 1),
                     Open::Folder(c, f) if c > ci => Open::Folder(c - 1, f),
                     o => o,
@@ -802,7 +824,19 @@ mod glue {
                         let folder_menu: Vec<String> = ["Add request", "Duplicate", "Copy"].map(String::from).into_iter().chain(paste.clone()).collect();
                         for (ri, r) in c.requests.iter().enumerate().filter(|(_, r)| shown(r)) {
                             let (tag, tone) = tag(r);
-                            place(&mut children, ci, &r.folder, 0, TreeItem { id: format!("{ci}/{ri}"), label: r.name.clone(), tag: tag.into(), tone, menu: ["Duplicate", "Copy", "Rename", "Delete"].map(String::from).to_vec(), drag: true, editing: self.renaming.as_deref() == Some(format!("{ci}/{ri}").as_str()), ..Default::default() }, &folder_menu);
+                            // Its saved responses under it; with some, its line opens it and its caret folds them.
+                            let examples: Vec<TreeItem> = r
+                                .examples
+                                .iter()
+                                .enumerate()
+                                .map(|(ei, x)| {
+                                    let id = format!("{ci}/{ri}/e{ei}");
+                                    let editing = self.renaming.as_deref() == Some(id.as_str());
+                                    TreeItem { id, label: x.name.clone(), tag: "e.g.".into(), menu: ["Rename", "Delete"].map(String::from).to_vec(), editing, ..Default::default() }
+                                })
+                                .collect();
+                            let opens = !examples.is_empty();
+                            place(&mut children, ci, &r.folder, 0, TreeItem { id: format!("{ci}/{ri}"), label: r.name.clone(), tag: tag.into(), tone, children: examples, open: opens, opens, menu: ["Duplicate", "Copy", "Rename", "Delete"].map(String::from).to_vec(), drag: true, editing: self.renaming.as_deref() == Some(format!("{ci}/{ri}").as_str()) }, &folder_menu);
                         }
                         sort(&mut children);
                         let id = format!("c{ci}");
@@ -812,6 +846,7 @@ mod glue {
                     .collect();
                 let selected = self.current().map(|o| match o {
                     Open::Request(ci, ri) => format!("{ci}/{ri}"),
+                    Open::Example(ci, ri, ei) => format!("{ci}/{ri}/e{ei}"),
                     Open::Settings(ci) => format!("c{ci}"),
                     Open::Folder(ci, fi) => self.collections.get(ci).and_then(|(_, c)| c.folders.get(fi)).map_or(String::new(), |f| format!("{ci}/f/{}", f.path.join("/"))),
                     Open::Draft(_) | Open::Environment(_) => String::new(),
@@ -859,6 +894,7 @@ mod glue {
                             (Open::Draft(_), Some((_, r))) if *r != Request::new(&r.name) => format!("{}  {}  \u{2022}", tag(r).0, r.name),
                             (_, Some((_, r))) => format!("{}  {}", tag(r).0, r.name),
                             (Open::Settings(ci), _) => self.collections.get(*ci).map_or(String::new(), |(_, c)| c.name.clone()),
+                            (Open::Example(ci, ri, ei), _) => self.example(*ci, *ri, *ei).map_or(String::new(), |(r, x)| format!("{}  {}", tag(r).0, x.name)),
                             (Open::Folder(ci, fi), _) => self.collections.get(*ci).and_then(|(_, c)| c.folders.get(*fi)).and_then(|f| f.path.last()).cloned().unwrap_or_default(),
                             (Open::Environment(i), _) => self.environments.get(*i).map_or(String::new(), |e| e.name.clone()),
                             _ => String::new(),
@@ -869,6 +905,7 @@ mod glue {
             }
             match self.current() {
                 Some(Open::Settings(ci)) if ci < self.collections.len() => self.settings_page(&mut main, &self.collections[ci].1),
+                Some(Open::Example(ci, ri, ei)) if self.example(ci, ri, ei).is_some() => self.example_page(&mut main, ci, ri, ei),
                 Some(Open::Folder(ci, fi)) if self.collections.get(ci).is_some_and(|(_, c)| fi < c.folders.len()) => {
                     let f = &self.collections[ci].1.folders[fi];
                     main.push(Node::text("Runs on every request in this folder, after the collection's script and before the request's own.", TextStyle::Muted));
@@ -1117,20 +1154,16 @@ mod glue {
                 "variables" => left.push(live("variables", vec![Field { multiline: true, wrap: true, ..field("variables", "Variables, as JSON", &r.variables) }])),
                 _ => left.push(pairs("params", &params, "Key")),
             }
-            main.push(Node::Panes { left, right: self.answer_pane(answer), below: self.below, movable: Some("response-place".into()) });
+            let savable = matches!(self.current(), Some(Open::Request(..)));
+            main.push(Node::Panes { left, right: self.answer_pane(answer, savable), below: self.below, movable: Some("response-place".into()) });
         }
 
         /// The answer beside the request, as in Bruno.
-        fn answer_pane(&self, answer: Option<&Result<Answer, String>>) -> Vec<Node> {
+        fn answer_pane(&self, answer: Option<&Result<Answer, String>>, savable: bool) -> Vec<Node> {
             let status = match answer {
                 // The status in a pill coloured by its class, the time and size quieter beside it.
                 Some(Ok(a)) => {
-                    let tone = match a.status {
-                        100..=199 => Token::Muted,
-                        200..=299 => Token::Accent,
-                        300..=399 => Token::Amber,
-                        _ => Token::Danger,
-                    };
+                    let tone = tone(a.status);
                     let pill = Style { padding_x: 6., padding_y: 1., radius: 4., background: Some(tone), text_color: Some(Token::Bg), text_size: Some(TextSize::Sm), bold: true, ..Style::default() };
                     let quiet = Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() };
                     let row = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., ..Style::default() };
@@ -1138,7 +1171,8 @@ mod glue {
                         style: row,
                         children: vec![
                             Node::Box { style: pill, children: vec![label_node(&format!("{} {}", a.status, model::reason(a.status)))], click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None },
-                            Node::Label { text: format!("{} ms \u{b7} {}", a.millis, model::size(a.body.len())), style: quiet, marks: vec![] },
+                            // A saved example keeps no time.
+                            Node::Label { text: if savable { format!("{} ms \u{b7} {}", a.millis, model::size(a.body.len())) } else { model::size(a.body.len()) }, style: quiet, marks: vec![] },
                         ],
                         click: None,
                         value: String::new(),
@@ -1152,7 +1186,13 @@ mod glue {
                 Some(Err(e)) => return vec![Node::text("Response", TextStyle::Title), Node::text(e.clone(), TextStyle::Error)],
                 None => Node::text("Press Send to see the response here.", TextStyle::Muted),
             };
-            let mut right = vec![Node::row(vec![Node::text("Response", TextStyle::Title), status])];
+            // A response that came back can be kept with its request, as Postman's Save as example does.
+            let save = (savable && matches!(answer, Some(Ok(_)))).then(|| {
+                let link = Style { padding_x: 6., padding_y: 2., radius: 4., text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() };
+                bx(link, vec![label_node("Save as example")], Some("save-example"), "")
+            });
+            // Beside the status, clear of the pane's handle at the right.
+            let mut right = vec![Node::row(std::iter::once(Node::text("Response", TextStyle::Title)).chain([status]).chain(save).collect())];
             let Some(Ok(a)) = answer else { return right };
             let mut tabs = vec![Tab { id: "body".into(), label: "Body".into() }, Tab { id: "headers".into(), label: format!("Headers ({})", a.headers.len()) }];
             let scripted = !a.tests.is_empty();
@@ -1184,6 +1224,80 @@ mod glue {
             }
             right.push(Node::Viewer { text: body });
             right
+        }
+
+        fn example(&self, ci: usize, ri: usize, ei: usize) -> Option<(&Request, &model::Example)> {
+            let r = self.collections.get(ci)?.1.requests.get(ri)?;
+            Some((r, r.examples.get(ei)?))
+        }
+
+        /// A saved response: the request as it went, then what came back, as Postman shows an example.
+        fn example_page(&self, main: &mut Vec<Node>, ci: usize, ri: usize, ei: usize) {
+            let Some((_, x)) = self.example(ci, ri, ei) else { return };
+            // The request as it went, every part editable as in Postman.
+            let line = Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., full_width: true, ..Style::default() };
+            let method = Node::Label { text: x.method.clone(), style: Style { bold: true, mono: true, text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] };
+            let url = Node::Form { id: "example-url".into(), fields: vec![field("url", "", &x.url)], submit: String::new(), inline: true, change: Some("example-url".into()) };
+            main.push(bx(line, vec![method, url], None, ""));
+            let params = Request { url: x.url.clone(), ..Request::new("") }.params();
+            let on = |kv: &[Kv]| kv.iter().filter(|k| k.on).count();
+            let count = |label: &str, n: usize| if n == 0 { label.to_owned() } else { format!("{label} ({n})") };
+            let tab = if matches!(self.tab, "headers" | "body") { self.tab } else { "params" };
+            let tabs = vec![
+                Tab { id: "params".into(), label: count("Params", on(&params)) },
+                Tab { id: "headers".into(), label: count("Headers", on(&x.headers)) },
+                Tab { id: "body".into(), label: if x.body.is_empty() { "Body".into() } else { "Body \u{2022}".into() } },
+            ];
+            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None }];
+            left.push(match tab {
+                "headers" => pairs("example-headers", &x.headers, "Key"),
+                "body" => live("example-body", vec![Field { multiline: true, wrap: true, ..field("body", "", &x.body) }]),
+                _ => pairs("example-params", &params, "Key"),
+            });
+            // What came back, with the status it is filed under.
+            // The status as the response shows it, a pill in its class's colour; a click lists the others.
+            let shown = format!("{} {}", x.status, model::reason(x.status)).trim().to_owned();
+            let pill = Style { direction: Direction::Row, align: Some(Place::Center), gap: 2., padding_x: 6., padding_y: 1., radius: 4., background: Some(tone(x.status)), text_color: Some(Token::Bg), text_size: Some(TextSize::Sm), bold: true, ..Style::default() };
+            let mut status = vec![Node::Box {
+                style: pill,
+                children: vec![label_node(&shown), Node::Icon { name: "arrow_drop_down".into(), color: Some(Token::Bg), size: Some(16.) }],
+                click: Some("status-menu".into()),
+                value: String::new(),
+                copy: None,
+                tip: Some("Status code of this example".into()),
+                keys: vec![],
+                pick: None,
+            }];
+            if self.picking_status {
+                let item = |c: u16| {
+                    let on = c == x.status;
+                    let row = Style { direction: Direction::Row, align: Some(Place::Center), gap: 10., height: Some(28.), padding_x: 10., radius: 4., text_size: Some(TextSize::Sm), text_color: Some(if on { Token::Text } else { Token::Muted }), background: on.then_some(Token::Selected), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() };
+                    let code = Node::Label { text: c.to_string(), style: Style { bold: true, mono: true, text_color: Some(tone(c)), ..Style::default() }, marks: vec![] };
+                    bx(row, vec![code, label_node(model::reason(c))], Some("example-status"), &c.to_string())
+                };
+                let rows = (100..600).filter(|c| !model::reason(*c).is_empty()).map(item).collect();
+                let menu = Style { width: Some(260.), absolute: true, top: Some(26.), left: Some(0.), float: true, background: Some(Token::SurfaceCard), border: Some(Token::Border), radius: 6., ..Style::default() };
+                status.push(bx(menu, vec![Node::Scroll { id: "status-codes".into(), style: Style { max_height: Some(280.), padding_x: 4., padding_y: 4., ..Style::default() }, children: rows, lazy: false }], None, ""));
+            }
+            let head = Style { direction: Direction::Row, align: Some(Place::Center), gap: 10., ..Style::default() };
+            let mut right = vec![bx(head, vec![Node::text("Response", TextStyle::Title), bx(Style::default(), status, None, "")], None, "")];
+            let at = if self.answer_tab == "headers" { "headers" } else { "body" };
+            let tabs = vec![Tab { id: "body".into(), label: "Body".into() }, Tab { id: "headers".into(), label: count("Headers", on(&x.response_headers)) }];
+            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None });
+            right.push(if at == "headers" {
+                pairs("example-response-headers", &x.response_headers, "Key")
+            } else {
+                Node::Viewer { text: model::pretty(&x.response) }
+            });
+            main.push(Node::Panes { left, right, below: self.below, movable: Some("response-place".into()) });
+        }
+
+        /// Changes the example in the open tab and keeps it.
+        fn edit_example(&mut self, change: impl FnOnce(&mut model::Example)) {
+            let Some(Open::Example(ci, ri, ei)) = self.current() else { return };
+            let Some(x) = self.collections.get_mut(ci).and_then(|(_, c)| c.requests.get_mut(ri)).and_then(|r| r.examples.get_mut(ei)) else { return };
+            change(x);
+            self.save(ci);
         }
 
         fn settings_page(&self, main: &mut Vec<Node>, c: &Collection) {
@@ -1235,6 +1349,7 @@ mod glue {
                 _ => false,
             };
             self.picking_lang = id == "lang-menu" && !self.picking_lang;
+            self.picking_status = id == "status-menu" && !self.picking_status;
             match id {
                 "new-menu" | "new-request-menu" | "lang-menu" => {}
                 "new-collection" => {
@@ -1303,10 +1418,33 @@ mod glue {
                 "new-graphql" => self.new_request(Kind::Graphql),
                 "find" => self.find = value.to_owned(),
                 "find-clear" => self.find.clear(),
+                "example-url" => self.edit_example(|x| x.url = text("url")),
+                "example-params" => self.edit_example(|x| {
+                    let mut r = Request { url: x.url.clone(), ..Request::new("") };
+                    r.set_params(rows());
+                    x.url = r.url;
+                }),
+                "example-headers" => self.edit_example(|x| x.headers = rows()),
+                "example-body" => self.edit_example(|x| x.body = text("body")),
+                "example-status" => self.edit_example(|x| x.status = value.split(' ').next().and_then(|c| c.parse().ok()).unwrap_or(x.status)),
+                "example-response-headers" => self.edit_example(|x| x.response_headers = rows()),
+                "save-example" => {
+                    let Some(Open::Request(ci, ri)) = self.current() else { return };
+                    let Some(Some(Ok(a))) = self.active.map(|i| &self.tabs[i].1) else { return };
+                    let r = &self.collections[ci].1.requests[ri];
+                    let name = (1..).map(|n| if n == 1 { "Example".to_owned() } else { format!("Example {n}") }).find(|n| !r.examples.iter().any(|x| x.name == *n)).unwrap_or_default();
+                    let kv = |hs: &[(String, String)]| hs.iter().map(|(k, v)| Kv::new(k, v)).collect();
+                    let x = model::Example { name, method: r.method.clone(), url: r.url.clone(), headers: r.headers.clone(), body: r.body.clone(), status: a.status, response_headers: kv(&a.headers), response: a.body.clone() };
+                    self.collections[ci].1.requests[ri].examples.push(x);
+                    let ei = self.collections[ci].1.requests[ri].examples.len() - 1;
+                    self.save(ci);
+                    self.open(Open::Example(ci, ri, ei));
+                }
                 "import" => self.import(value),
                 "tree" => match self.item(value) {
                     Some(Item::Collection(ci)) => self.open(Open::Settings(ci)),
                     Some(Item::Request(ci, ri)) => self.open(Open::Request(ci, ri)),
+                    Some(Item::Example(ci, ri, ei)) => self.open(Open::Example(ci, ri, ei)),
                     Some(Item::Folder(ci, path)) => {
                         let c = &mut self.collections[ci].1;
                         let fi = c.folders.iter().position(|f| f.path == path).unwrap_or_else(|| {
@@ -1336,9 +1474,10 @@ mod glue {
                     match item {
                         Some(Item::Request(ci, ri)) => self.collections[ci].1.requests[ri].name = name,
                         Some(Item::Collection(ci)) => self.collections[ci].1.name = name,
+                        Some(Item::Example(ci, ri, ei)) => self.collections[ci].1.requests[ri].examples[ei].name = name,
                         _ => return,
                     }
-                    if let Some(Item::Request(ci, _) | Item::Collection(ci)) = item {
+                    if let Some(Item::Request(ci, _) | Item::Collection(ci) | Item::Example(ci, ..)) = item {
                         self.save(ci);
                     }
                 }
@@ -1389,6 +1528,18 @@ mod glue {
                     let id = form["item"].as_str().unwrap_or_default();
                     match (self.item(id), form["action"].as_str().unwrap_or_default()) {
                         (Some(_), "Rename") => self.renaming = Some(id.to_owned()),
+                        (Some(Item::Example(ci, ri, ei)), "Delete") => {
+                            let name = self.collections[ci].1.requests[ri].examples.remove(ei).name;
+                            self.forget(
+                                |o| o == Open::Example(ci, ri, ei),
+                                |o| match o {
+                                    Open::Example(c, r, e) if c == ci && r == ri && e > ei => Open::Example(c, r, e - 1),
+                                    o => o,
+                                },
+                            );
+                            self.save(ci);
+                            self.notice = Some((format!("Deleted {name}."), false));
+                        }
                         (Some(Item::Request(ci, ri)), "Delete") => self.dropping_request = Some((ci, ri)),
                         (Some(Item::Collection(ci)), "Delete") => self.dropping = Some(ci),
                         (Some(Item::Collection(ci)), "Add request") => self.new_request_in(Kind::Http, ci, Vec::new()),
@@ -1411,6 +1562,7 @@ mod glue {
                             // The tabs after it point one further on now.
                             self.forget(|_| false, |o| match o {
                                 Open::Request(c, r) if c == ci && r > ri => Open::Request(c, r + 1),
+                                Open::Example(c, r, e) if c == ci && r > ri => Open::Example(c, r + 1, e),
                                 o => o,
                             });
                             self.save(ci);

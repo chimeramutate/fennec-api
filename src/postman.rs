@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use crate::model::{Auth, BodyMode, Collection, Environment, Folder, Kind, Kv, RAW, Request};
+use crate::model::{Auth, BodyMode, Collection, Environment, Example, Folder, Kind, Kv, RAW, Request};
 
 const SCHEMA: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
 
@@ -66,6 +66,23 @@ fn items(found: &[Value], folder: &[String], folder_auth: Option<&Auth>, c: &mut
         };
         let mut req = request(name, folder, r, left_out);
         (req.pre_script, req.post_script) = (script(item, "prerequest"), script(item, "test"));
+        // Its saved responses, each with the request that got it (the request itself when that is missing).
+        req.examples = list(item, "response")
+            .iter()
+            .map(|x| {
+                let sent = x.get("originalRequest").map_or_else(|| req.clone(), |o| request(String::new(), folder, o, &mut Vec::new()));
+                Example {
+                    name: str_of(x, "name").unwrap_or("Example").to_owned(),
+                    method: sent.method,
+                    url: sent.url,
+                    headers: sent.headers,
+                    body: sent.body,
+                    status: x["code"].as_u64().and_then(|c| u16::try_from(c).ok()).unwrap_or(200),
+                    response_headers: list(x, "header").iter().filter_map(|h| kv(h, "key")).collect(),
+                    response: text_of(&x["body"]),
+                }
+            })
+            .collect();
         if let (Auth::Inherit, Some(a)) = (&req.auth, folder_auth) {
             req.auth = a.clone();
         }
@@ -200,6 +217,19 @@ pub fn export(c: &Collection) -> String {
             BodyMode::Form => request["body"] = json!({ "mode": "urlencoded", "urlencoded": r.form.iter().map(kv_json).collect::<Vec<_>>() }),
         }
         let mut item = json!({ "name": r.name, "request": request });
+        if !r.examples.is_empty() {
+            item["response"] = r
+                .examples
+                .iter()
+                .map(|x| {
+                    let mut sent = json!({ "method": x.method, "header": x.headers.iter().map(kv_json).collect::<Vec<_>>(), "url": { "raw": x.url } });
+                    if !x.body.is_empty() {
+                        sent["body"] = json!({ "mode": "raw", "raw": x.body });
+                    }
+                    json!({ "name": x.name, "originalRequest": sent, "status": crate::model::reason(x.status), "code": x.status, "header": x.response_headers.iter().map(kv_json).collect::<Vec<_>>(), "body": x.response })
+                })
+                .collect();
+        }
         if let Some(e) = events(&r.pre_script, &r.post_script) {
             item["event"] = e;
         }
@@ -371,6 +401,21 @@ mod tests {
         assert!(left_out.is_empty());
         let f = |path: &[&str], pre: &str, post: &str| Folder { path: path.iter().map(|p| p.to_string()).collect(), pre_script: pre.into(), post_script: post.into() };
         assert_eq!(c.folders, vec![f(&["F"], "a", ""), f(&["F", "G"], "", "b")]);
+        assert_eq!(import(&export(&c)).unwrap().0, c);
+    }
+
+    #[test]
+    fn examples_import_and_export_back() {
+        let text = r#"{"info":{"name":"E","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+          "item":[{"name":"update-deposit","request":{"method":"PUT","url":"{{base}}/retirement/monthly-deposit"},
+            "response":[{"name":"example","originalRequest":{"method":"PUT","header":[{"key":"X","value":"1"}],"body":{"mode":"raw","raw":"{\"a\":1}"},"url":{"raw":"{{base}}/retirement/monthly-deposit"}},
+              "status":"OK","code":200,"header":[{"key":"Content-Type","value":"application/json"}],"body":"{\"responseCode\":\"00\"}"}]}]}"#;
+        let (c, left_out) = import(text).unwrap();
+        assert!(left_out.is_empty());
+        let x = &c.requests[0].examples[0];
+        assert_eq!((x.name.as_str(), x.method.as_str(), x.url.as_str(), x.status), ("example", "PUT", "{{base}}/retirement/monthly-deposit", 200));
+        assert_eq!((x.headers.clone(), x.body.as_str()), (vec![Kv::new("X", "1")], "{\"a\":1}"));
+        assert_eq!((x.response_headers.clone(), x.response.as_str()), (vec![Kv::new("Content-Type", "application/json")], "{\"responseCode\":\"00\"}"));
         assert_eq!(import(&export(&c)).unwrap().0, c);
     }
 
