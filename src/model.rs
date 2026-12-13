@@ -20,6 +20,46 @@ pub struct Collection {
     pub post_script: String,
 }
 
+/// A set of variables such as Dev or Prod, kept apart from the collections:
+/// the one in use goes over any collection's variables.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Environment {
+    pub name: String,
+    #[serde(default)]
+    pub variables: Vec<Kv>,
+}
+
+impl Collection {
+    /// As a request sees it: `env`'s variables over the collection's.
+    pub fn resolved(&self, env: Option<&Environment>) -> Collection {
+        let mut c = self.clone();
+        for v in env.iter().flat_map(|e| &e.variables).filter(|v| v.on) {
+            c.variables.retain(|x| x.key != v.key);
+            c.variables.push(v.clone());
+        }
+        c
+    }
+
+    /// Puts back what a script left of `resolved`'s variables: a name goes
+    /// to `env` when it has it or is new, else to the collection.
+    // ponytail: with an environment in use, an unset name stays; drop it when scripts need unset there.
+    pub fn take_back(&mut self, env: Option<&mut Environment>, vars: Vec<Kv>) {
+        let Some(env) = env else {
+            self.variables = vars;
+            return;
+        };
+        for v in vars {
+            if let Some(x) = env.variables.iter_mut().find(|x| x.on && x.key == v.key) {
+                x.value = v.value;
+            } else if let Some(x) = self.variables.iter_mut().find(|x| x.key == v.key) {
+                x.value = v.value;
+            } else {
+                env.variables.push(v);
+            }
+        }
+    }
+}
+
 /// A key, a value, and whether it is sent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Kv {
@@ -249,7 +289,7 @@ impl Request {
         let all = format!("{} {} {}", self.url, headers.iter().map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(" "), body);
         let missing = unknown(&all, &vars);
         if !missing.is_empty() {
-            return Err(format!("No value for {}. Add it to the collection's variables.", missing.iter().map(|k| format!("{{{{{k}}}}}")).collect::<Vec<_>>().join(", ")));
+            return Err(format!("No value for {}. Add it to the collection's or environment's variables.", missing.iter().map(|k| format!("{{{{{k}}}}}")).collect::<Vec<_>>().join(", ")));
         }
         let body = if graphql { graphql_body(&fill(&self.query, &vars), &fill(&self.variables, &vars))? } else { fill(&body, &vars) };
         Ok((fill(&self.url, &vars), headers.into_iter().map(|(n, v)| (fill(&n, &vars), fill(&v, &vars))).collect(), body))
@@ -423,6 +463,19 @@ mod tests {
         r.url = "http://x".into();
         r.variables = "{id: 7".into();
         assert!(r.wire(&Collection::default()).unwrap_err().contains("not valid JSON"));
+    }
+
+    #[test]
+    fn the_environment_in_use_goes_over_the_collection_and_takes_script_values_back() {
+        let mut c = Collection { variables: vec![Kv::new("base", "http://x"), Kv::new("v", "1")], ..Default::default() };
+        let mut dev = Environment { name: "Dev".into(), variables: vec![Kv::new("base", "http://dev"), Kv { on: false, ..Kv::new("v", "off") }] };
+        assert_eq!(c.resolved(None).variables, c.variables);
+        assert_eq!(c.resolved(Some(&dev)).variables, vec![Kv::new("v", "1"), Kv::new("base", "http://dev")]);
+        let (url, ..) = Request { url: "{{base}}/u".into(), ..Request::new("r") }.wire(&c.resolved(Some(&dev))).unwrap();
+        assert_eq!(url, "http://dev/u");
+        c.take_back(Some(&mut dev), vec![Kv::new("v", "2"), Kv::new("base", "http://dev2"), Kv::new("token", "t")]);
+        assert_eq!(c.variables, vec![Kv::new("base", "http://x"), Kv::new("v", "2")]);
+        assert_eq!(dev.variables, vec![Kv::new("base", "http://dev2"), Kv { on: false, ..Kv::new("v", "off") }, Kv::new("token", "t")]);
     }
 
     #[test]
