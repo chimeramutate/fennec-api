@@ -3,6 +3,8 @@
 //! API Client for Portix: requests kept in collections, sent through
 //! Portix's `http`, and collections imported from and exported to Postman.
 
+pub mod cookies;
+pub mod curl;
 pub mod export;
 pub mod model;
 pub mod postman;
@@ -18,7 +20,7 @@ mod glue {
     use portix_extension::ui::{Direction, Field, Hover, Key, Node, Pair, Pick, Place, Row, Status, Style, Tab, TextSize, TextStyle, Token, TreeItem};
 
     use crate::model::{self, Auth, BodyMode, Collection, Environment, Folder, Kind, Kv, Request};
-    use crate::{export, postman, script, snippet};
+    use crate::{cookies, curl, export, postman, script, snippet};
 
     /// The private file of each collection, in the order shown.
     const KEY: &str = "collections";
@@ -31,14 +33,21 @@ mod glue {
     const PLACE: &str = "response-place";
     /// The language Code snippet shows, kept between runs.
     const LANG: &str = "snippet-lang";
+    /// The requests sent, newest first, and how many are kept.
+    const HISTORY: &str = "history.json";
+    const HISTORY_MAX: usize = 100;
+    /// The cookie jar's private file.
+    const JAR: &str = "cookies.json";
     /// The most of an answer's body shown; the rest is cut.
     const SHOWN: usize = 1 << 20;
     /// The body kinds as their radios say them, in Postman's words.
     /// The body radios, as Postman shows them; raw has a language beside it.
-    const BODY_CHOICES: [&str; 3] = ["none", "x-www-form-urlencoded", "raw"];
+    const BODY_CHOICES: [&str; 5] = ["none", "form-data", "x-www-form-urlencoded", "raw", "binary"];
 
     #[derive(Default)]
     struct Answer {
+        /// The address it was asked of, with the variables filled in.
+        url: String,
         status: u16,
         millis: u32,
         headers: Vec<(String, String)>,
@@ -120,10 +129,40 @@ mod glue {
         dropping_env: Option<usize>,
         /// The + menu's Request shows its kinds.
         requesting: bool,
-        /// The sidebar's Collections and Environments sections that are closed.
-        folded: [bool; 2],
+        /// The sidebar's Collections, Environments and History sections that are closed.
+        folded: [bool; 3],
+        /// The requests sent, newest first.
+        history: Vec<model::Sent>,
+        /// Cookies the answers set, sent back with later requests.
+        jar: Vec<cookies::Cookie>,
         /// The sidebar's search: requests by name or URL, folders, collections and environments by name.
         find: String,
+    }
+
+    /// Unix seconds.
+    fn now() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    }
+
+    /// How long ago `at` was, or until when it lasts, in a word or two.
+    fn span(secs: u64) -> String {
+        match secs {
+            0..=59 => format!("{secs} s"),
+            60..=3599 => format!("{} min", secs / 60),
+            3600..=86_399 => format!("{} h", secs / 3600),
+            _ => format!("{} d", secs / 86_400),
+        }
+    }
+
+    /// A history group for something sent `secs` ago. Spans, not calendar
+    /// days: the extension does not know the time zone.
+    fn ago(secs: u64) -> &'static str {
+        match secs {
+            0..=3599 => "Last hour",
+            3600..=86_399 => "Last 24 hours",
+            86_400..=604_799 => "Last 7 days",
+            _ => "Older",
+        }
     }
 
     /// A small square button holding one icon, with a tooltip.
@@ -376,7 +415,9 @@ mod glue {
             environment: String::new(),
             dropping_env: None,
             requesting: false,
-            folded: [false; 2],
+            folded: [false; 3],
+            history: Vec::new(),
+            jar: Vec::new(),
             find: String::new(),
         });
     }
@@ -384,6 +425,91 @@ mod glue {
     fn pairs(id: &str, rows: &[Kv], key_label: &str) -> Node {
         let rows = rows.iter().map(|r| Pair { key: r.key.clone(), value: r.value.clone(), on: r.on }).collect();
         Node::Pairs { id: id.into(), rows, key_label: key_label.into(), value_label: "Value".into() }
+    }
+
+    /// Files that came in by path, from a cURL command or a Postman file:
+    /// Portix sends only files chosen in its dialog, so they are asked for again.
+    fn choose_again(requests: &[Request]) -> String {
+        let names: Vec<&str> = requests.iter().flat_map(|r| r.files.iter().map(|f| f.value.as_str()).chain((!r.file.is_empty()).then_some(r.file.as_str()))).filter(|p| !p.is_empty()).map(model::file_name).collect();
+        if names.is_empty() { String::new() } else { format!(" Choose {} again in the Body tab before sending.", names.join(", ")) }
+    }
+
+    /// One field sent as `id` on each change. A form's field keeps the focus
+    /// where it is when the page is drawn again, as an `Input` does not.
+    fn one_field(id: &str, name: &str, value: &str) -> Node {
+        Node::Form { id: id.into(), fields: vec![field(name, "", value)], submit: String::new(), inline: true, change: Some(id.into()) }
+    }
+
+    fn quiet(text: &str) -> Node {
+        Node::Label { text: text.into(), style: Style { text_size: Some(TextSize::Xs), text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] }
+    }
+
+    /// A × that sends `click` with `value`.
+    fn drop_button(click: &str, value: &str, tip: &str) -> Node {
+        Node::Box {
+            style: Style { padding_x: 4., padding_y: 4., radius: 4., hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() },
+            children: vec![Node::Icon { name: "close".into(), color: Some(Token::Muted), size: Some(14.) }],
+            click: Some(click.into()),
+            value: value.into(),
+            copy: None,
+            tip: Some(tip.into()),
+            keys: vec![],
+            pick: None,
+        }
+    }
+
+    /// A file's name as a field shows it, read only: its folders name the user.
+    fn file_chip(path: &str) -> Node {
+        let style = Style { grow: true, direction: Direction::Row, align: Some(Place::Center), height: Some(36.), padding_x: 10., radius: 6., border: Some(Token::Border), mono: true, text_size: Some(TextSize::Sm), ..Style::default() };
+        bx(style, vec![label_node(model::file_name(path))], None, "")
+    }
+
+    /// form-data's files under its text fields: each a key and the file's name.
+    fn file_rows(files: &[Kv]) -> Vec<Node> {
+        // Under the fields' Key and Value columns: a gap where their tick boxes are.
+        let row = Style { direction: Direction::Row, align: Some(Place::Center), gap: 10., full_width: true, ..Style::default() };
+        let tick = || bx(Style { width: Some(17.), ..Style::default() }, vec![], None, "");
+        let mut out = vec![bx(Style { padding_y: 4., ..row.clone() }, vec![tick(), quiet("Files, sent after the fields above")], None, "")];
+        for (i, f) in files.iter().enumerate() {
+            let id = format!("file-key-{i}");
+            let key = bx(Style { grow: true, ..Style::default() }, vec![one_field(&id, "key", &f.key)], None, "");
+            out.push(bx(row.clone(), vec![tick(), key, file_chip(&f.value), drop_button("file-drop", &i.to_string(), "Leave this file out")], None, ""));
+        }
+        out.push(bx(row, vec![tick(), Node::File { id: "file-add".into(), label: "Add file".into(), read: false }], None, ""));
+        out
+    }
+
+    /// binary's file, and how it goes.
+    fn binary_rows(file: &str) -> Vec<Node> {
+        let row = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., full_width: true, ..Style::default() };
+        let chosen = if file.is_empty() { quiet("No file chosen.") } else { file_chip(file) };
+        let label = if file.is_empty() { "Choose file" } else { "Change file" };
+        vec![
+            bx(row, vec![Node::File { id: "binary-file".into(), label: label.into(), read: false }, chosen], None, ""),
+            quiet("Sent as it is, as application/octet-stream unless a Content-Type header says otherwise. At most 100 MB."),
+        ]
+    }
+
+    /// The Settings tab: each setting with what it does, as Postman lists them.
+    fn settings_rows(s: &model::Settings) -> Vec<Node> {
+        let item = |title: &str, about: &str, control: Node| {
+            let text = bx(Style { grow: true, gap: 2., ..Style::default() }, vec![Node::Label { text: title.into(), style: Style { text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] }, quiet(about)], None, "");
+            let control = bx(Style { width: Some(260.), ..Style::default() }, vec![control], None, "");
+            bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 16., full_width: true, padding_y: 10., ..Style::default() }, vec![text, control], None, "")
+        };
+        let on_off = |id: &str, on: bool| Node::Choice { id: id.into(), options: vec!["On".into(), "Off".into()], selected: Some(if on { "On" } else { "Off" }.into()) };
+        let input = |id: &str, value: String| one_field(id, id, &value);
+        let timeout = if s.timeout_ms == 0 { String::new() } else { s.timeout_ms.to_string() };
+        let mut out = vec![
+            item("Request timeout", "Milliseconds to wait for the whole answer. Empty waits 30 s; at most 600000.", input("timeout", timeout)),
+            item("Follow redirects", "Off shows a 3xx answer as it is, with its Location and cookies.", on_off("follow-redirects", s.follow_redirects)),
+            item("Verify SSL certificates", "Off accepts any certificate, for a server with its own.", on_off("verify-tls", s.verify_tls)),
+            item("Proxy", "An http:// or https:// proxy for this request, as http://proxy.example.com:8080. Empty sends direct.", input("proxy", s.proxy.clone())),
+        ];
+        if !s.verify_tls {
+            out.push(Node::text("Certificates are not checked: anyone between you and the server can read and change this request and its answer.", TextStyle::Error));
+        }
+        out
     }
 
     fn field(name: &str, label: &str, value: &str) -> Field {
@@ -412,10 +538,10 @@ mod glue {
     }
 
     /// The request tabs for a kind of request.
-    fn request_tabs(kind: Kind) -> [&'static str; 5] {
+    fn request_tabs(kind: Kind) -> [&'static str; 6] {
         match kind {
-            Kind::Http => ["params", "body", "headers", "auth", "scripts"],
-            Kind::Graphql => ["query", "variables", "headers", "auth", "scripts"],
+            Kind::Http => ["params", "body", "headers", "auth", "scripts", "settings"],
+            Kind::Graphql => ["query", "variables", "headers", "auth", "scripts", "settings"],
         }
     }
 
@@ -431,14 +557,31 @@ mod glue {
     /// The answer to `r`, sent as it is with `c`'s variables. The console
     /// gets a line for it, as Postman's does: the request as it went out and
     /// what came back, red when it failed or the status is 400 or more.
-    fn fetch(c: &Collection, r: &Request) -> Result<Answer, String> {
+    fn fetch(c: &Collection, r: &Request, jar: &[cookies::Cookie]) -> Result<Answer, String> {
         let method = if r.kind == Kind::Graphql { "POST".to_owned() } else { r.method.clone() };
-        let (url, headers, body) = r.wire(c).inspect_err(|e| host::error(e))?;
+        let model::Wire { url, mut headers, body, payload } = r.wire(c).inspect_err(|e| host::error(e))?;
+        // The jar's cookies for the site, unless the request names its own.
+        if let Some(cookie) = cookies::header(jar, &url, now()).filter(|_| !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("cookie"))) {
+            headers.push(("Cookie".into(), cookie));
+        }
         let shown = |hs: &[(String, String)]| hs.iter().map(|(n, v)| format!("\n  {n}: {v}")).collect::<String>();
-        let sent = format!("Request headers{}\n\nRequest body\n{body}", shown(&headers));
+        // Files by their names only: a path names the user.
+        let shown_body = match &payload {
+            Some(model::Payload::Parts(parts)) => parts.iter().map(|(n, v, file)| if *file { format!("{n}: {}", model::file_name(v)) } else { format!("{n}: {v}") }).collect::<Vec<_>>().join("\n"),
+            Some(model::Payload::File(path)) => model::file_name(path).to_owned(),
+            None => body.clone(),
+        };
+        let sent = format!("Request headers{}\n\nRequest body\n{shown_body}", shown(&headers));
         let line = format!("{method} {url}");
-        let wire = http::Request { method, url, headers: headers.into_iter().map(|(name, value)| http::Header { name, value }).collect(), body };
-        let answer = http::send(&wire).map(|a| Answer {
+        let wire = http::Request { method, url: url.clone(), headers: headers.into_iter().map(|(name, value)| http::Header { name, value }).collect(), body };
+        let s = &r.settings;
+        let settings = http::Settings { timeout_ms: s.timeout_ms, follow_redirects: s.follow_redirects, verify_tls: s.verify_tls, proxy: s.proxy.trim().to_owned() };
+        let payload = payload.map(|p| match p {
+            model::Payload::Parts(parts) => http::Payload::Parts(parts.into_iter().map(|(name, value, file)| http::Part { name, value, file }).collect()),
+            model::Payload::File(path) => http::Payload::File(path),
+        });
+        let answer = http::send_with(&wire, &settings, payload.as_ref()).map(|a| Answer {
+            url,
             status: a.status,
                 millis: a.millis,
                 headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(),
@@ -475,7 +618,7 @@ mod glue {
     /// Sends `r` between its scripts: the collection's, its folders', then
     /// the request's pre-request ones, the request, then the post-response ones. The
     /// variables come back when the scripts changed them.
-    fn scripted_send(c: &Collection, r: &Request, environment: &str) -> (Result<Answer, String>, Option<Vec<Kv>>) {
+    fn scripted_send(c: &Collection, r: &Request, environment: &str, jar: &[cookies::Cookie]) -> (Result<Answer, String>, Option<Vec<Kv>>) {
         let ctx = script::Ctx::new(&r.name, environment, script_send);
         let (c2, r2, pre) = match script::prepare(c, r, &ctx) {
             Ok(x) => x,
@@ -486,7 +629,7 @@ mod glue {
             }
         };
         pre.console.iter().for_each(|l| host::log(l));
-        let mut answer = fetch(&c2, &r2);
+        let mut answer = fetch(&c2, &r2, jar);
         let mut variables = c2.variables;
         if let Ok(a) = &mut answer {
             let got = script::Got { code: a.status, millis: a.millis, headers: a.headers.clone(), body: a.body.clone() };
@@ -548,7 +691,7 @@ mod glue {
     /// What Copy keeps for Paste.
     #[derive(Clone)]
     enum Clip {
-        Request(Request),
+        Request(Box<Request>),
         /// A collection or folder: its name, its requests and its folders' scripts, with the folders inside it.
         Folder(String, Vec<Request>, Vec<Folder>),
     }
@@ -568,6 +711,9 @@ mod glue {
             self.code_lang = storage::get(LANG).filter(|l| snippet::LANGS.contains(&l.as_str())).unwrap_or_else(|| snippet::LANGS[0].into());
             self.environments = files::read(ENVS).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
             self.environment = storage::get(ENV).unwrap_or_default();
+            let json = |name| files::read(name).ok().flatten().unwrap_or_default();
+            self.history = serde_json::from_str(&json(HISTORY)).unwrap_or_default();
+            self.jar = serde_json::from_str(&json(JAR)).unwrap_or_default();
             let names: Vec<String> = serde_json::from_str(&storage::get(KEY).unwrap_or_default()).unwrap_or_default();
             self.collections = names
                 .into_iter()
@@ -593,6 +739,15 @@ mod glue {
         /// Writes the environments and which is in use; a failure is said.
         fn save_envs(&mut self) {
             let wrote = files::write(ENVS, &serde_json::to_string(&self.environments).unwrap_or_default()).and_then(|_| storage::set(ENV, &self.environment));
+            if let Err(e) = wrote {
+                self.notice = Some((format!("Could not save: {e}"), true));
+            }
+        }
+
+        /// Writes the history and the cookie jar; a failure is said.
+        fn save_kept(&mut self) {
+            let write = |name: &str, text: String| files::write(name, &text);
+            let wrote = write(HISTORY, serde_json::to_string(&self.history).unwrap_or_default()).and_then(|_| write(JAR, serde_json::to_string(&self.jar).unwrap_or_default()));
             if let Err(e) = wrote {
                 self.notice = Some((format!("Could not save: {e}"), true));
             }
@@ -823,6 +978,7 @@ mod glue {
             match postman::import(text) {
                 Ok((c, left_out)) => {
                     let (name, count, scripts) = (c.name.clone(), c.requests.len(), c.script_count());
+                    let choose = choose_again(&c.requests);
                     let ci = self.add(c);
                     self.vetting = (scripts > 0).then_some(ci);
                     self.open(if count > 0 { Open::Request(ci, 0) } else { Open::Settings(ci) });
@@ -830,7 +986,7 @@ mod glue {
                     if !left_out.is_empty() {
                         said += &format!(" Left out, as this extension has no place for them: {}.", left_out.join(", "));
                     }
-                    self.notice = Some((said, false));
+                    self.notice = Some((said + &choose, false));
                 }
                 Err(e) => self.notice = Some((format!("Could not import: {e}"), true)),
             }
@@ -839,11 +995,29 @@ mod glue {
         fn send(&mut self) {
             let Some(open) = self.current() else { return };
             let Some((c, r)) = self.request(open) else { return };
+            let r = r.clone();
+            // Kept as it went: the collection's auth and variables filled in, the
+            // environment's left to the one in use when it is opened again.
+            let kept = {
+                let mut k = r.clone();
+                if k.auth == Auth::Inherit {
+                    k.auth = c.auth.clone();
+                }
+                let env = self.env().map(|e| e.variables.as_slice()).unwrap_or_default();
+                let own: Vec<Kv> = c.variables.iter().filter(|v| !env.iter().any(|e| e.on && e.key == v.key)).cloned().collect();
+                Request { examples: Vec::new(), folder: Vec::new(), pre_script: String::new(), post_script: String::new(), ..k.filled(&own) }
+            };
             // Without scripts, a request goes as it always has.
-            let scripted = c.scripts(r, false).into_iter().chain(c.scripts(r, true)).any(|s| !s.trim().is_empty());
+            let scripted = c.scripts(&r, false).into_iter().chain(c.scripts(&r, true)).any(|s| !s.trim().is_empty());
             let c = c.resolved(self.env());
             let env = self.env().map(|e| e.name.clone()).unwrap_or_default();
-            let (answer, variables) = if scripted { scripted_send(&c, r, &env) } else { (fetch(&c, r), None) };
+            let (answer, variables) = if scripted { scripted_send(&c, &r, &env, &self.jar) } else { (fetch(&c, &r, &self.jar), None) };
+            if let Ok(a) = &answer {
+                cookies::take(&mut self.jar, &a.url, &a.headers, now());
+            }
+            self.history.insert(0, model::Sent { at: now(), request: kept, status: answer.as_ref().ok().map(|a| a.status) });
+            self.history.truncate(HISTORY_MAX);
+            self.save_kept();
             if let Some(v) = variables {
                 let name = self.environment.clone();
                 let env = self.environments.iter_mut().find(|e| e.name == name);
@@ -977,6 +1151,31 @@ mod glue {
                     // The one in use has a tick, as Postman's has.
                     let used = (e.name == self.environment).then(|| Node::Icon { name: "check".into(), color: Some(Token::Accent), size: Some(14.) });
                     side.push(bx(style, std::iter::once(name).chain(used).collect(), Some("env-open"), &i.to_string()));
+                }
+            }
+            side.push(rule());
+            side.push(section("side-history", "History", !self.folded[2]));
+            if !self.folded[2] {
+                // Newest first, under how long ago they went: the path first, as it tells
+                // requests apart, then the host; a click opens a copy to send again.
+                let menu = ["Delete", "Clear history"].map(String::from).to_vec();
+                let mut groups: Vec<TreeItem> = Vec::new();
+                for (i, s) in self.history.iter().enumerate().filter(|(_, s)| has(&s.request.url) || has(&s.request.name)) {
+                    let (tag, tone) = tag(&s.request);
+                    let label = if s.request.url.trim().is_empty() { s.request.name.clone() } else { model::short(&s.request.url) };
+                    let when = ago(now().saturating_sub(s.at));
+                    if groups.last().is_none_or(|g| g.label != when) {
+                        groups.push(TreeItem { id: format!("g{}", groups.len()), label: when.into(), open: true, opens: true, menu: vec!["Clear history".into()], ..Default::default() });
+                    }
+                    let leaf = TreeItem { id: i.to_string(), label, tag: tag.into(), tone, menu: menu.clone(), ..Default::default() };
+                    groups.last_mut().expect("pushed above").children.push(leaf);
+                }
+                if self.history.is_empty() {
+                    side.push(Node::text("Sent requests show here.", TextStyle::Muted));
+                } else if groups.is_empty() {
+                    side.push(Node::text("Nothing sent matches.", TextStyle::Muted));
+                } else {
+                    side.push(Node::Tree { id: "history".into(), items: groups, selected: None });
                 }
             }
             side.push(rule());
@@ -1211,6 +1410,8 @@ mod glue {
                         "body" => "Body".into(),
                         "headers" => count("Headers", r.headers.iter().filter(|h| h.on).count()),
                         "auth" => "Auth".into(),
+                        "settings" if !r.settings.plain() => "Settings \u{2022}".into(),
+                        "settings" => "Settings".into(),
                         "scripts" if !r.pre_script.trim().is_empty() || !r.post_script.trim().is_empty() => "Scripts \u{2022}".into(),
                         "scripts" => "Scripts".into(),
                         "query" => "Query".into(),
@@ -1234,7 +1435,9 @@ mod glue {
                     let raw = r.body_mode.raw();
                     let selected = match r.body_mode {
                         BodyMode::None => "none",
+                        BodyMode::Multipart => "form-data",
                         BodyMode::Form => "x-www-form-urlencoded",
+                        BodyMode::File => "binary",
                         _ => "raw",
                     };
                     let mut line = vec![Node::Choice { id: "body-mode".into(), options, selected: Some(selected.into()) }];
@@ -1267,9 +1470,15 @@ mod glue {
                     match r.body_mode {
                         BodyMode::None => left.push(Node::text("This request has no body.", TextStyle::Muted)),
                         BodyMode::Form => left.push(pairs("form", &r.form, "Key")),
+                        BodyMode::Multipart => {
+                            left.push(pairs("form-data", &r.form_data, "Key"));
+                            left.extend(file_rows(&r.files));
+                        }
+                        BodyMode::File => left.extend(binary_rows(&r.file)),
                         _ => left.push(live("body", vec![Field { multiline: true, wrap: true, ..field("body", "", &r.body) }])),
                     }
                 }
+                "settings" => left.extend(settings_rows(&r.settings)),
                 "scripts" => script_editor(&mut left, self.script_phase, "", &r.pre_script, &r.post_script),
                 "query" => left.push(live("query", vec![Field { multiline: true, wrap: true, ..field("query", "", &r.query) }])),
                 "variables" => left.push(live("variables", vec![Field { multiline: true, wrap: true, ..field("variables", "Variables, as JSON", &r.variables) }])),
@@ -1283,7 +1492,7 @@ mod glue {
         fn code_panel(&self, c: &Collection, r: &Request) -> Vec<Node> {
             let method = if r.kind == Kind::Graphql { "POST".to_owned() } else { r.method.clone() };
             let code = match r.wire(&c.resolved(self.env())) {
-                Ok((url, headers, body)) => snippet::code(&self.code_lang, &method, &url, &headers, &body),
+                Ok(w) => snippet::code(&self.code_lang, &method, &w.url, &w.headers, &w.body, w.payload.as_ref()),
                 Err(e) => e,
             };
             let copy = Node::Box {
@@ -1351,7 +1560,21 @@ mod glue {
                 let passed = a.tests.iter().filter(|t| t.passed).count();
                 tabs.push(Tab { id: "tests".into(), label: format!("Tests ({passed}/{})", a.tests.len()) });
             }
-            let at = if self.answer_tab == "tests" && !scripted { "body" } else { self.answer_tab };
+            // The jar's cookies for the site the answer came from.
+            let site = cookies::parts(&a.url).map(|_| cookies::for_host(&self.jar, &a.url));
+            if let Some(kept) = &site {
+                tabs.push(Tab { id: "cookies".into(), label: format!("Cookies ({})", kept.len()) });
+            }
+            let at = match self.answer_tab {
+                "tests" if !scripted => "body",
+                "cookies" if site.is_none() => "body",
+                t => t,
+            };
+            if let (Some(kept), "cookies") = (&site, at) {
+                right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None });
+                right.extend(self.cookie_rows(kept, &a.url));
+                return right;
+            }
             right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None });
             if at == "tests" {
                 for t in &a.tests {
@@ -1362,6 +1585,12 @@ mod glue {
             if at == "headers" {
                 let rows = a.headers.iter().enumerate().map(|(i, (n, v))| Row { id: i.to_string(), cells: vec![n.clone(), v.clone()], status: None }).collect();
                 right.push(Node::Table { id: "answer-headers".into(), columns: vec!["Header".into(), "Value".into()], rows, selected: None, search: None, checked: None, copy: true });
+                return right;
+            }
+            if a.body.is_empty() {
+                // A redirect, a 204 or a HEAD: say so rather than draw an empty box.
+                let location = a.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("location")).map(|(_, v)| format!(" It points to {v}."));
+                right.push(Node::text(format!("The answer has no body.{}", location.unwrap_or_default()), TextStyle::Muted));
                 return right;
             }
             let mut body = model::pretty(&a.body);
@@ -1375,6 +1604,45 @@ mod glue {
             }
             right.push(Node::Viewer { text: body });
             right
+        }
+
+        /// The jar's cookies for the answer's site, each with its × to drop it.
+        fn cookie_rows(&self, kept: &[(usize, &cookies::Cookie)], url: &str) -> Vec<Node> {
+            let host = cookies::parts(url).map(|p| p.1).unwrap_or_default();
+            let quiet = Style { text_size: Some(TextSize::Xs), text_color: Some(Token::Muted), ..Style::default() };
+            if kept.is_empty() {
+                return vec![Node::Label { text: format!("No cookies for {host}. The ones its answers set are kept and sent with later requests to it."), style: quiet, marks: vec![] }];
+            }
+            let at = now();
+            let mut out = vec![Node::Label { text: format!("Kept for {host} and sent with later requests to it."), style: quiet.clone(), marks: vec![] }];
+            for (i, c) in kept {
+                let lasts = c.expires.map_or("until cleared".to_owned(), |e| format!("for {}", span(e.saturating_sub(at))));
+                let meta = format!("{} \u{b7} path {} \u{b7} {lasts}{}", c.domain, c.path, if c.secure { " \u{b7} https only" } else { "" });
+                let text = bx(
+                    Style { grow: true, gap: 2., ..Style::default() },
+                    vec![
+                        Node::Label { text: format!("{} = {}", c.name, c.value), style: Style { mono: true, text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] },
+                        Node::Label { text: meta, style: quiet.clone(), marks: vec![] },
+                    ],
+                    None,
+                    "",
+                );
+                let row = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., full_width: true, padding_y: 6., ..Style::default() };
+                let drop = Node::Box {
+                    style: Style { padding_x: 4., padding_y: 4., radius: 4., hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() },
+                    children: vec![Node::Icon { name: "close".into(), color: Some(Token::Muted), size: Some(14.) }],
+                    click: Some("cookie-drop".into()),
+                    value: i.to_string(),
+                    copy: None,
+                    tip: Some("Drop this cookie".into()),
+                    keys: vec![],
+                    pick: None,
+                };
+                out.push(bx(row, vec![text, drop], None, ""));
+            }
+            let link = Style { padding_x: 6., padding_y: 2., radius: 4., text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() };
+            out.push(Node::row(vec![bx(link, vec![label_node(&format!("Clear the cookies of {host}"))], Some("cookies-clear"), url)]));
+            out
         }
 
         fn example(&self, ci: usize, ri: usize, ei: usize) -> Option<(&Request, &model::Example)> {
@@ -1638,6 +1906,16 @@ mod glue {
                     }
                 }
                 "method" => self.edit(|r| r.method = value.to_owned()),
+                // A cURL command pasted into the address fills the whole request, as in Postman.
+                "url" | "send" if text("url").trim_start().starts_with("curl ") => match curl::parse(&text("url")) {
+                    Some((new, left_out)) => {
+                        self.edit(|r| *r = Request { name: r.name.clone(), folder: std::mem::take(&mut r.folder), pre_script: std::mem::take(&mut r.pre_script), post_script: std::mem::take(&mut r.post_script), examples: std::mem::take(&mut r.examples), ..new.clone() });
+                        let note = if left_out.is_empty() { String::new() } else { format!(" Left out: {}.", left_out.join(", ")) };
+                        let choose = choose_again(std::slice::from_ref(&new));
+                        self.notice = Some((format!("Filled in from the cURL command.{note}{choose}"), false));
+                    }
+                    None => self.notice = Some(("That cURL command has no address to send to.".into(), true)),
+                },
                 "url" => self.edit(|r| r.url = text("url").trim().to_owned()),
                 "send" => {
                     self.edit(|r| r.url = text("url").trim().to_owned());
@@ -1649,7 +1927,9 @@ mod glue {
                 "auth-edit" => self.edit(|r| r.auth = auth_from(&r.auth)),
                 "body-mode" => self.edit(|r| {
                     r.body_mode = match value {
+                        "form-data" => BodyMode::Multipart,
                         "x-www-form-urlencoded" => BodyMode::Form,
+                        "binary" => BodyMode::File,
                         "raw" if r.body_mode.raw().is_some() => r.body_mode,
                         "raw" => BodyMode::Json,
                         _ => BodyMode::None,
@@ -1665,10 +1945,31 @@ mod glue {
                 "body-lang" => self.edit(|r| r.body_mode = model::RAW.iter().find(|m| m.1 == value).map_or(BodyMode::Json, |m| m.0)),
                 "body" => self.edit(|r| r.body = text("body")),
                 "form" => self.edit(|r| r.form = rows()),
+                "form-data" => self.edit(|r| r.form_data = rows()),
+                "file-add" => self.edit(|r| r.files.push(Kv::new("file", value))),
+                "file-drop" => self.edit(|r| {
+                    if let Some(i) = value.parse::<usize>().ok().filter(|i| *i < r.files.len()) {
+                        r.files.remove(i);
+                    }
+                }),
+                k if k.starts_with("file-key-") => {
+                    let i = k["file-key-".len()..].parse::<usize>().unwrap_or(usize::MAX);
+                    let key = text("key");
+                    self.edit(|r| {
+                        if let Some(f) = r.files.get_mut(i) {
+                            f.key = key;
+                        }
+                    })
+                }
+                "binary-file" => self.edit(|r| r.file = value.to_owned()),
+                "timeout" => self.edit(|r| r.settings.timeout_ms = text("timeout").trim().parse::<u32>().map_or(0, |ms| ms.min(600_000))),
+                "proxy" => self.edit(|r| r.settings.proxy = text("proxy").trim().to_owned()),
+                "follow-redirects" => self.edit(|r| r.settings.follow_redirects = value == "On"),
+                "verify-tls" => self.edit(|r| r.settings.verify_tls = value == "On"),
                 "query" => self.edit(|r| r.query = text("query")),
                 "variables" => self.edit(|r| r.variables = text("variables")),
-                "tab" => self.tab = ["params", "body", "headers", "auth", "scripts", "query", "variables"].into_iter().find(|t| *t == value).unwrap_or("params"),
-                "answer" => self.answer_tab = ["headers", "tests"].into_iter().find(|t| *t == value).unwrap_or("body"),
+                "tab" => self.tab = ["params", "body", "headers", "auth", "scripts", "query", "variables", "settings"].into_iter().find(|t| *t == value).unwrap_or("params"),
+                "answer" => self.answer_tab = ["headers", "tests", "cookies"].into_iter().find(|t| *t == value).unwrap_or("body"),
                 "script-phase" => self.script_phase = if value == "Post-response" { "post" } else { "pre" },
                 "pre-script" => self.edit(|r| r.pre_script = text("script")),
                 "post-script" => self.edit(|r| r.post_script = text("script")),
@@ -1725,7 +2026,7 @@ mod glue {
                             self.save(ci);
                             self.open(Open::Request(ci, ri + 1));
                         }
-                        (Some(Item::Request(ci, ri)), "Copy") => self.clip = Some(Clip::Request(self.collections[ci].1.requests[ri].clone())),
+                        (Some(Item::Request(ci, ri)), "Copy") => self.clip = Some(Clip::Request(Box::new(self.collections[ci].1.requests[ri].clone()))),
                         (Some(Item::Collection(ci)), "Copy") => {
                             // Pasted it is a folder, so the collection's scripts become that folder's.
                             let c = &self.collections[ci].1;
@@ -1743,7 +2044,7 @@ mod glue {
                                 Some(Clip::Folder(name, requests, folders)) => self.paste(ci, at, name, requests, folders),
                                 Some(Clip::Request(mut r)) => {
                                     r.folder = at;
-                                    self.collections[ci].1.requests.push(r);
+                                    self.collections[ci].1.requests.push(*r);
                                     self.save(ci);
                                     self.open(Open::Request(ci, self.collections[ci].1.requests.len() - 1));
                                 }
@@ -1801,6 +2102,34 @@ mod glue {
                 "drop-ask" => self.dropping = self.collection_index(),
                 "side-collections" => self.folded[0] = !self.folded[0],
                 "side-environments" => self.folded[1] = !self.folded[1],
+                "side-history" => self.folded[2] = !self.folded[2],
+                // A copy to change and send again, in a tab of its own.
+                "history" => {
+                    if let Some(s) = value.parse::<usize>().ok().and_then(|i| self.history.get(i)) {
+                        self.drafts.requests.push(s.request.clone());
+                        self.open(Open::Draft(self.drafts.requests.len() - 1));
+                    }
+                }
+                "history-menu" => {
+                    match (form["item"].as_str().and_then(|i| i.parse::<usize>().ok()), form["action"].as_str()) {
+                        (Some(i), Some("Delete")) if i < self.history.len() => drop(self.history.remove(i)),
+                        (_, Some("Clear history")) => self.history.clear(),
+                        _ => return,
+                    }
+                    self.save_kept();
+                }
+                "cookie-drop" => {
+                    if let Some(i) = value.parse::<usize>().ok().filter(|i| *i < self.jar.len()) {
+                        self.jar.remove(i);
+                        self.save_kept();
+                    }
+                }
+                "cookies-clear" => {
+                    let gone: Vec<usize> = cookies::for_host(&self.jar, value).into_iter().map(|(i, _)| i).collect();
+                    let mut i = 0;
+                    self.jar.retain(|_| (!gone.contains(&i), i += 1).0);
+                    self.save_kept();
+                }
                 "environment" => {
                     self.environment = if value == NO_ENV { String::new() } else { value.to_owned() };
                     self.save_envs();
