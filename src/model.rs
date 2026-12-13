@@ -72,6 +72,9 @@ impl Collection {
             Auth::Bearer { token } => !token.is_empty(),
             Auth::Basic { username, password } => !username.is_empty() || !password.is_empty(),
             Auth::ApiKey { value, .. } => !value.is_empty(),
+            Auth::Digest { password, .. } => !password.is_empty(),
+            Auth::Aws { secret_key, .. } => !secret_key.is_empty(),
+            Auth::OAuth2(o) => [&o.client_secret, &o.password, &o.access_token, &o.refresh_token].iter().any(|s| !s.is_empty()),
             Auth::Inherit | Auth::None => false,
         };
         filled(&self.auth) || self.requests.iter().any(|r| filled(&r.auth)) || self.variables.iter().any(|v| !v.value.is_empty())
@@ -188,9 +191,52 @@ pub enum Auth {
     Basic { username: String, password: String },
     /// A header of its own name.
     ApiKey { key: String, value: String },
+    /// Answers the server's 401 challenge.
+    Digest { username: String, password: String },
+    /// AWS Signature v4.
+    Aws {
+        access_key: String,
+        secret_key: String,
+        region: String,
+        service: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        session_token: String,
+    },
+    #[serde(rename = "oauth2")]
+    OAuth2(Box<OAuth2>),
 }
 
-pub const AUTHS: [&str; 5] = ["Inherit from collection", "No auth", "Bearer token", "Basic auth", "API key"];
+/// OAuth 2.0 by client credentials or password, and the token it got.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OAuth2 {
+    /// "client_credentials" or "password".
+    #[serde(default)]
+    pub grant: String,
+    #[serde(default)]
+    pub token_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    /// The client goes in the form, rather than in a Basic header.
+    #[serde(default)]
+    pub in_body: bool,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    /// Unix seconds; 0 when the server did not say.
+    #[serde(default)]
+    pub expires_at: u64,
+}
+
+pub const AUTHS: [&str; 8] = ["Inherit from collection", "No auth", "Bearer token", "Basic auth", "API key", "Digest auth", "AWS Signature", "OAuth 2.0"];
 
 impl Auth {
     pub fn label(&self) -> &'static str {
@@ -200,6 +246,9 @@ impl Auth {
             Auth::Bearer { .. } => 2,
             Auth::Basic { .. } => 3,
             Auth::ApiKey { .. } => 4,
+            Auth::Digest { .. } => 5,
+            Auth::Aws { .. } => 6,
+            Auth::OAuth2(_) => 7,
         }]
     }
 
@@ -209,7 +258,23 @@ impl Auth {
             "Bearer token" => Auth::Bearer { token: String::new() },
             "Basic auth" => Auth::Basic { username: String::new(), password: String::new() },
             "API key" => Auth::ApiKey { key: String::new(), value: String::new() },
+            "Digest auth" => Auth::Digest { username: String::new(), password: String::new() },
+            "AWS Signature" => Auth::Aws { access_key: String::new(), secret_key: String::new(), region: "us-east-1".into(), service: String::new(), session_token: String::new() },
+            "OAuth 2.0" => Auth::OAuth2(Box::new(OAuth2 { grant: "client_credentials".into(), ..OAuth2::default() })),
             _ => Auth::Inherit,
+        }
+    }
+
+    /// With `f` over each value a person types, as `{{variables}}` are filled in.
+    pub fn filled(&self, f: &dyn Fn(&str) -> String) -> Auth {
+        match self {
+            Auth::Bearer { token } => Auth::Bearer { token: f(token) },
+            Auth::Basic { username, password } => Auth::Basic { username: f(username), password: f(password) },
+            Auth::ApiKey { key, value } => Auth::ApiKey { key: f(key), value: f(value) },
+            Auth::Digest { username, password } => Auth::Digest { username: f(username), password: f(password) },
+            Auth::Aws { access_key, secret_key, region, service, session_token } => Auth::Aws { access_key: f(access_key), secret_key: f(secret_key), region: f(region), service: f(service), session_token: f(session_token) },
+            Auth::OAuth2(o) => Auth::OAuth2(Box::new(OAuth2 { token_url: f(&o.token_url), client_id: f(&o.client_id), client_secret: f(&o.client_secret), scope: f(&o.scope), username: f(&o.username), password: f(&o.password), ..(**o).clone() })),
+            a => a.clone(),
         }
     }
 
@@ -219,6 +284,7 @@ impl Auth {
             Auth::Bearer { token } => Some(("Authorization".into(), format!("Bearer {token}"))),
             Auth::Basic { username, password } => Some(("Authorization".into(), format!("Basic {}", base64(format!("{username}:{password}").as_bytes())))),
             Auth::ApiKey { key, value } if !key.is_empty() => Some((key.clone(), value.clone())),
+            Auth::OAuth2(o) if !o.access_token.is_empty() => Some(("Authorization".into(), format!("Bearer {}", o.access_token))),
             _ => None,
         }
     }
@@ -412,20 +478,21 @@ impl Request {
         let vars: Vec<(String, String)> = vars.iter().filter(|v| v.on).map(|v| (v.key.clone(), v.value.clone())).collect();
         let f = |s: &str| fill(s, &vars);
         let rows = |rows: &[Kv]| rows.iter().map(|k| Kv { key: f(&k.key), value: f(&k.value), on: k.on }).collect();
-        let auth = match &self.auth {
-            Auth::Bearer { token } => Auth::Bearer { token: f(token) },
-            Auth::Basic { username, password } => Auth::Basic { username: f(username), password: f(password) },
-            Auth::ApiKey { key, value } => Auth::ApiKey { key: f(key), value: f(value) },
-            a => a.clone(),
-        };
+        let auth = self.auth.filled(&f);
         Request { url: f(&self.url), params_off: rows(&self.params_off), headers: rows(&self.headers), form: rows(&self.form), form_data: rows(&self.form_data), files: rows(&self.files), body: f(&self.body), query: f(&self.query), variables: f(&self.variables), auth, ..self.clone() }
     }
 
     /// What goes on the wire, with `{{variables}}` of `c` filled in: the
     /// headers on, the auth header and a content type when the body has one
     /// and no header names it. `Err` names the variables with no value.
+    /// The auth it goes with, `c`'s when it inherits, with `c`'s `{{variables}}` filled in.
+    pub fn auth_in(&self, c: &Collection) -> Auth {
+        let vars: Vec<(String, String)> = c.variables.iter().filter(|v| v.on).map(|v| (v.key.clone(), v.value.clone())).collect();
+        (if self.auth == Auth::Inherit { &c.auth } else { &self.auth }).filled(&|s| fill(s, &vars))
+    }
+
     pub fn wire(&self, c: &Collection) -> Result<Wire, String> {
-        let auth = if self.auth == Auth::Inherit { &c.auth } else { &self.auth };
+        let auth = self.auth_in(c);
         let mut headers: Vec<(String, String)> = self.headers.iter().filter(|h| h.on && !h.key.is_empty()).map(|h| (h.key.clone(), h.value.clone())).collect();
         let has = |headers: &[(String, String)], name: &str| headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(name));
         if let Some((n, v)) = auth.header().filter(|(n, _)| !has(&headers, n)) {

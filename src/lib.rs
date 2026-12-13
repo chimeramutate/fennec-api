@@ -3,6 +3,7 @@
 //! API Client for Portix: requests kept in collections, sent through
 //! Portix's `http`, and collections imported from and exported to Postman.
 
+pub mod auth;
 pub mod cookies;
 pub mod curl;
 pub mod export;
@@ -19,8 +20,8 @@ mod glue {
     use portix_extension::guest::{Guest, export_extension};
     use portix_extension::ui::{Direction, Field, Hover, Key, Node, Pair, Pick, Place, Row, Status, Style, Tab, TextSize, TextStyle, Token, TreeItem};
 
-    use crate::model::{self, Auth, BodyMode, Collection, Environment, Folder, Kind, Kv, Request};
-    use crate::{cookies, curl, export, postman, script, snippet};
+    use crate::model::{self, Auth, BodyMode, Collection, Environment, Folder, Kind, Kv, OAuth2, Request};
+    use crate::{auth, cookies, curl, export, postman, script, snippet};
 
     /// The private file of each collection, in the order shown.
     const KEY: &str = "collections";
@@ -573,14 +574,27 @@ mod glue {
         };
         let sent = format!("Request headers{}\n\nRequest body\n{shown_body}", shown(&headers));
         let line = format!("{method} {url}");
-        let wire = http::Request { method, url: url.clone(), headers: headers.into_iter().map(|(name, value)| http::Header { name, value }).collect(), body };
-        let s = &r.settings;
-        let settings = http::Settings { timeout_ms: s.timeout_ms, follow_redirects: s.follow_redirects, verify_tls: s.verify_tls, proxy: s.proxy.trim().to_owned() };
+        let auth = r.auth_in(c);
+        aws(&auth, &method, &url, &mut headers, payload.is_none().then_some(body.as_str()));
+        let mut wire = http::Request { method, url: url.clone(), headers: headers.into_iter().map(|(name, value)| http::Header { name, value }).collect(), body };
+        let settings = settings_of(&r.settings);
         let payload = payload.map(|p| match p {
             model::Payload::Parts(parts) => http::Payload::Parts(parts.into_iter().map(|(name, value, file)| http::Part { name, value, file }).collect()),
             model::Payload::File(path) => http::Payload::File(path),
         });
-        let answer = http::send_with(&wire, &settings, payload.as_ref()).map(|a| Answer {
+        let mut got = http::send_with(&wire, &settings, payload.as_ref());
+        // Digest answers the server's challenge, so it takes a 401 first.
+        if let (Auth::Digest { username, password }, Ok(a)) = (&auth, &got) {
+            let challenge = a.headers.iter().find(|h| a.status == 401 && h.name.eq_ignore_ascii_case("www-authenticate")).map(|h| h.value.clone());
+            let path = url.split_once("://").and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..])).unwrap_or("/");
+            let mut nonce = [0u8; 8];
+            let _ = getrandom::getrandom(&mut nonce);
+            if let Some(header) = challenge.and_then(|ch| auth::digest(&ch, &wire.method, path, username, password, &auth::hex(&nonce))) {
+                wire.headers.push(http::Header { name: "Authorization".into(), value: header });
+                got = http::send_with(&wire, &settings, payload.as_ref());
+            }
+        }
+        let answer = got.map(|a| Answer {
             url,
             status: a.status,
                 millis: a.millis,
@@ -596,6 +610,47 @@ mod glue {
             Err(e) => host::error(&format!("{line} \u{b7} {e}\n{sent}")),
         }
         answer
+    }
+
+    /// Signs the headers when `auth` is AWS's. A body Portix builds (`None`)
+    /// is not known here: its hash is left unsigned.
+    fn aws(auth: &Auth, method: &str, url: &str, headers: &mut Vec<(String, String)>, body: Option<&str>) {
+        if let Auth::Aws { access_key, secret_key, region, service, session_token } = auth {
+            let key = auth::AwsKey { access: access_key, secret: secret_key, region, service, token: session_token };
+            auth::aws_sign(method, url, headers, body, &key, &auth::amz_date(now()));
+        }
+    }
+
+    fn settings_of(s: &model::Settings) -> http::Settings {
+        http::Settings { timeout_ms: s.timeout_ms, follow_redirects: s.follow_redirects, verify_tls: s.verify_tls, proxy: s.proxy.trim().to_owned() }
+    }
+
+    /// A new access token for `o`, by its refresh token when it has one, else
+    /// by its grant. The console says it was asked for, never what came.
+    fn get_token(o: &mut OAuth2) -> Result<(), String> {
+        if o.token_url.trim().is_empty() {
+            return Err("Add the token URL in the Auth tab.".into());
+        }
+        let line = format!("POST {} (access token)", o.token_url);
+        let can_refresh = !o.refresh_token.is_empty();
+        for refresh in [true, false].into_iter().filter(|r| !r || can_refresh) {
+            let (headers, body) = auth::token_request(o, refresh);
+            let ask = http::Request { method: "POST".into(), url: o.token_url.clone(), headers: headers.into_iter().map(|(name, value)| http::Header { name, value }).collect(), body };
+            let a = http::send_with(&ask, &settings_of(&model::Settings::default()), None).inspect_err(|e| host::error(&format!("{line} \u{b7} {e}")))?;
+            match auth::token_answer(o, a.status, &a.body, now()) {
+                Ok(()) => {
+                    host::log(&format!("{line} \u{b7} {} {}", a.status, model::reason(a.status)));
+                    return Ok(());
+                }
+                Err(e) => {
+                    host::error(&format!("{line} \u{b7} {} {} \u{b7} {e}", a.status, model::reason(a.status)));
+                    if !refresh {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        unreachable!("the grant is always tried")
     }
 
     /// `pm.sendRequest`: through Portix, with a line in the console as a Send gets.
@@ -992,8 +1047,58 @@ mod glue {
             }
         }
 
+        /// The OAuth 2.0 auth `open` goes with, and the collection to save it in.
+        fn oauth(&mut self, open: Open) -> Option<(&mut OAuth2, Option<usize>)> {
+            let (c, ci, ri) = match open {
+                Open::Request(ci, ri) => (&mut self.collections.get_mut(ci)?.1, Some(ci), Some(ri)),
+                Open::Settings(ci) => (&mut self.collections.get_mut(ci)?.1, Some(ci), None),
+                Open::Draft(i) => (&mut self.drafts, None, Some(i)),
+                _ => return None,
+            };
+            let own = ri.and_then(|ri| c.requests.get(ri)).is_some_and(|r| r.auth != Auth::Inherit);
+            let auth = match ri {
+                Some(ri) if own => &mut c.requests[ri].auth,
+                _ => &mut c.auth,
+            };
+            match auth {
+                Auth::OAuth2(o) => Some((o, ci)),
+                _ => None,
+            }
+        }
+
+        /// Gets `open` an access token when it has none that lasts, or always when `again`.
+        fn token(&mut self, open: Open, again: bool) -> Result<(), String> {
+            let vars: Vec<(String, String)> = match open {
+                Open::Request(ci, _) | Open::Settings(ci) => self.collections.get(ci).map(|(_, c)| c.resolved(self.env()).variables).unwrap_or_default(),
+                _ => self.drafts.resolved(self.env()).variables,
+            }
+            .into_iter()
+            .filter(|v| v.on)
+            .map(|v| (v.key, v.value))
+            .collect();
+            let Some((o, _)) = self.oauth(open) else { return Ok(()) };
+            if !again && o.fresh(now()) {
+                return Ok(());
+            }
+            let Auth::OAuth2(mut filled) = Auth::OAuth2(Box::new(o.clone())).filled(&|s| model::fill(s, &vars)) else { return Ok(()) };
+            get_token(&mut filled)?;
+            if let Some((o, ci)) = self.oauth(open) {
+                (o.access_token, o.refresh_token, o.expires_at) = (filled.access_token, filled.refresh_token, filled.expires_at);
+                if let Some(ci) = ci {
+                    self.save(ci);
+                }
+            }
+            Ok(())
+        }
+
         fn send(&mut self) {
             let Some(open) = self.current() else { return };
+            if let Err(e) = self.token(open, false) {
+                if let Some(i) = self.active {
+                    self.tabs[i].1 = Some(Err(e));
+                }
+                return;
+            }
             let Some((c, r)) = self.request(open) else { return };
             let r = r.clone();
             // Kept as it went: the collection's auth and variables filled in, the
@@ -1491,8 +1596,12 @@ mod glue {
         /// Code snippet: the request as it would go out, variables filled in, as code in a language to copy.
         fn code_panel(&self, c: &Collection, r: &Request) -> Vec<Node> {
             let method = if r.kind == Kind::Graphql { "POST".to_owned() } else { r.method.clone() };
-            let code = match r.wire(&c.resolved(self.env())) {
-                Ok(w) => snippet::code(&self.code_lang, &method, &w.url, &w.headers, &w.body, w.payload.as_ref()),
+            let c = c.resolved(self.env());
+            let code = match r.wire(&c) {
+                Ok(mut w) => {
+                    aws(&r.auth_in(&c), &method, &w.url, &mut w.headers, w.payload.is_none().then_some(w.body.as_str()));
+                    snippet::code(&self.code_lang, &method, &w.url, &w.headers, &w.body, w.payload.as_ref())
+                }
                 Err(e) => e,
             };
             let copy = Node::Box {
@@ -1763,7 +1872,23 @@ mod glue {
                 Auth::Bearer { .. } => Auth::Bearer { token: text("token") },
                 Auth::Basic { .. } => Auth::Basic { username: text("username"), password: text("password") },
                 Auth::ApiKey { .. } => Auth::ApiKey { key: text("key"), value: text("value") },
+                Auth::Digest { .. } => Auth::Digest { username: text("username"), password: text("password") },
+                Auth::Aws { .. } => Auth::Aws { access_key: text("access_key"), secret_key: text("secret_key"), region: text("region"), service: text("service"), session_token: text("session_token") },
+                // The username and password are not on the form for every grant.
+                Auth::OAuth2(o) => {
+                    let keep = |k: &str, old: &str| form[k].as_str().unwrap_or(old).to_owned();
+                    Auth::OAuth2(Box::new(OAuth2 { token_url: text("token_url"), client_id: text("client_id"), client_secret: text("client_secret"), scope: text("scope"), username: keep("username", &o.username), password: keep("password", &o.password), ..(**o).clone() }))
+                }
                 a => a.clone(),
+            };
+            let oauth_edit = |a: &mut Auth| {
+                if let Auth::OAuth2(o) = a {
+                    match id.trim_start_matches("collection-") {
+                        "auth-grant" => o.grant = if value == "Password" { "password".into() } else { "client_credentials".into() },
+                        "auth-client" => o.in_body = value == "In the body",
+                        _ => (o.access_token, o.refresh_token, o.expires_at) = (String::new(), String::new(), 0),
+                    }
+                }
             };
             // Request opens its kinds and keeps the menu up; anything else closes it.
             self.requesting = id == "new-request-menu" && !self.requesting;
@@ -1925,6 +2050,19 @@ mod glue {
                 "headers" => self.edit(|r| r.headers = rows()),
                 "auth" => self.edit(|r| r.auth = Auth::from_label(value)),
                 "auth-edit" => self.edit(|r| r.auth = auth_from(&r.auth)),
+                "auth-grant" | "auth-client" | "auth-forget" => self.edit(|r| oauth_edit(&mut r.auth)),
+                "collection-auth-grant" | "collection-auth-client" | "collection-auth-forget" => self.edit_collection(|c| oauth_edit(&mut c.auth)),
+                "auth-token" | "collection-auth-token" => {
+                    let open = match (id, self.current(), self.collection_index()) {
+                        ("auth-token", Some(open), _) => Some(open),
+                        (_, _, Some(ci)) => Some(Open::Settings(ci)),
+                        _ => None,
+                    };
+                    // Done shows in the token's line under the button.
+                    if let Some(Err(e)) = open.map(|open| self.token(open, true)) {
+                        self.notice = Some((e, true));
+                    }
+                }
                 "body-mode" => self.edit(|r| {
                     r.body_mode = match value {
                         "form-data" => BodyMode::Multipart,
@@ -2202,9 +2340,49 @@ mod glue {
         match auth {
             Auth::Bearer { token } => main.push(live(id, vec![field("token", "Token", token)])),
             Auth::Basic { username, password } => {
-                main.push(live(id, vec![field("username", "Username", username), Field { secret: true, ..field("password", "Password", password) }]))
+                main.push(live(id, vec![field("username", "Username", username), Field { secret: true, reveal: true, ..field("password", "Password", password) }]))
             }
             Auth::ApiKey { key, value } => main.push(live(id, vec![field("key", "Header", key), field("value", "Value", value)])),
+            Auth::Digest { username, password } => {
+                main.push(live(id, vec![field("username", "Username", username), Field { secret: true, reveal: true, ..field("password", "Password", password) }]));
+                main.push(Node::text("Sent after the server's 401 names its challenge.", TextStyle::Muted));
+            }
+            Auth::Aws { access_key, secret_key, region, service, session_token } => main.push(live(
+                id,
+                vec![
+                    field("access_key", "Access key ID", access_key),
+                    Field { secret: true, reveal: true, ..field("secret_key", "Secret access key", secret_key) },
+                    field("region", "Region", region),
+                    field("service", "Service", service),
+                    Field { secret: true, reveal: true, ..field("session_token", "Session token", session_token) },
+                ],
+            )),
+            Auth::OAuth2(o) => {
+                let pre = id.trim_end_matches("-edit");
+                let password = o.grant == "password";
+                main.push(Node::row(vec![
+                    Node::Select { id: format!("{pre}-grant"), label: "Grant".into(), options: vec!["Client credentials".into(), "Password".into()], selected: Some(if password { "Password" } else { "Client credentials" }.into()) },
+                    Node::Select { id: format!("{pre}-client"), label: "Client sent".into(), options: vec!["As a Basic auth header".into(), "In the body".into()], selected: Some(if o.in_body { "In the body" } else { "As a Basic auth header" }.into()) },
+                ]));
+                let mut fields = vec![field("token_url", "Token URL", &o.token_url), field("client_id", "Client ID", &o.client_id), Field { secret: true, reveal: true, ..field("client_secret", "Client secret", &o.client_secret) }, field("scope", "Scope", &o.scope)];
+                if password {
+                    fields.extend([field("username", "Username", &o.username), Field { secret: true, reveal: true, ..field("password", "Password", &o.password) }]);
+                }
+                main.push(live(id, fields));
+                let t = now();
+                let state = match () {
+                    _ if o.access_token.is_empty() => "No token yet. Send asks for one.".to_owned(),
+                    _ if o.expires_at == 0 => "Holding a token; the server did not say for how long.".to_owned(),
+                    _ if o.fresh(t) => format!("Holding a token, good for {} more.", span(o.expires_at - t)),
+                    _ => "The token ran out. Send asks for a new one.".to_owned(),
+                };
+                let mut row = vec![Node::Button { id: format!("{pre}-token"), label: "Get new access token".into(), primary: false }];
+                if !o.access_token.is_empty() {
+                    row.push(Node::Button { id: format!("{pre}-forget"), label: "Forget token".into(), primary: false });
+                }
+                main.push(Node::row(row));
+                main.push(Node::text(state, TextStyle::Muted));
+            }
             _ => main.push(Node::text("No auth header is sent.", TextStyle::Muted)),
         }
     }
