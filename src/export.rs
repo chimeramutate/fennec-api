@@ -95,6 +95,11 @@ pub fn insomnia(c: &Collection) -> String {
             let body = match r.body_mode {
                 BodyMode::None => json!({}),
                 BodyMode::Form => json!({ "mimeType": "application/x-www-form-urlencoded", "params": kv(&r.form) }),
+                BodyMode::Multipart => {
+                    let files = r.files.iter().filter(|f| !f.key.is_empty()).map(|f| json!({ "name": tag(&f.key), "type": "file", "fileName": f.value, "disabled": !f.on }));
+                    json!({ "mimeType": "multipart/form-data", "params": kv(&r.form_data).into_iter().chain(files).collect::<Vec<_>>() })
+                }
+                BodyMode::File => json!({ "mimeType": "application/octet-stream", "fileName": r.file }),
                 m => json!({ "mimeType": m.raw().map_or("text/plain", |x| x.3), "text": tag(&r.body) }),
             };
             (r.method.clone(), body)
@@ -135,6 +140,12 @@ pub fn bruno(c: &Collection) -> String {
                 BodyMode::Json => json!({ "mode": "json", "json": r.body }),
                 BodyMode::Xml => json!({ "mode": "xml", "xml": r.body }),
                 BodyMode::Form => json!({ "mode": "formUrlEncoded", "formUrlEncoded": rows(&r.form) }),
+                BodyMode::Multipart => {
+                    let text = r.form_data.iter().filter(|h| !h.key.is_empty()).map(|h| json!({ "name": h.key, "value": h.value, "type": "text", "enabled": h.on }));
+                    let files = r.files.iter().filter(|h| !h.key.is_empty()).map(|h| json!({ "name": h.key, "value": [h.value], "type": "file", "enabled": h.on }));
+                    json!({ "mode": "multipartForm", "multipartForm": text.chain(files).collect::<Vec<_>>() })
+                }
+                BodyMode::File => json!({ "mode": "file", "file": [{ "filePath": r.file, "contentType": "application/octet-stream", "selected": true }] }),
                 _ => json!({ "mode": "text", "text": r.body }),
             }
         };
@@ -253,6 +264,17 @@ pub fn openapi(c: &Collection) -> String {
                 BodyMode::Form => {
                     let form: Map<String, Value> = r.form.iter().filter(|f| f.on && !f.key.is_empty()).map(|f| (f.key.clone(), Value::String(f.value.clone()))).collect();
                     Some(("application/x-www-form-urlencoded", Value::Object(form)))
+                }
+                // A schema, as an example cannot hold a file.
+                BodyMode::Multipart => {
+                    let text = r.form_data.iter().filter(|f| f.on && !f.key.is_empty()).map(|f| (f.key.clone(), json!({ "type": "string", "example": f.value })));
+                    let files = r.files.iter().filter(|f| f.on && !f.key.is_empty()).map(|f| (f.key.clone(), json!({ "type": "string", "format": "binary" })));
+                    op["requestBody"] = json!({ "content": { "multipart/form-data": { "schema": { "type": "object", "properties": Value::Object(text.chain(files).collect()) } } } });
+                    None
+                }
+                BodyMode::File => {
+                    op["requestBody"] = json!({ "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } } });
+                    None
                 }
                 m => (!r.body.trim().is_empty()).then(|| (m.raw().map_or("text/plain", |x| x.3), example(&r.body))),
             }

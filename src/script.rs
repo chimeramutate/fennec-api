@@ -221,7 +221,7 @@ mod tests {
         let c = Collection { variables: vec![Kv::new("base", "http://x")], pre_script: "pm.environment.set('id', 7)".into(), ..Default::default() };
         let r = Request { url: "{{base}}/u/{{id}}".into(), pre_script: "pm.request.headers.upsert({key:'X-Id', value: pm.variables.get('id')})".into(), ..Request::new("r") };
         let (c2, r2, _) = prepare(&c, &r, &Ctx::default()).unwrap();
-        let (url, headers, _) = r2.wire(&c2).unwrap();
+        let crate::model::Wire { url, headers, .. } = r2.wire(&c2).unwrap();
         assert_eq!(url, "http://x/u/7");
         assert!(headers.contains(&("X-Id".into(), "7".into())));
     }
@@ -230,7 +230,7 @@ mod tests {
     fn a_body_set_by_script_is_sent_even_when_the_body_was_none() {
         let r = Request { pre_script: "pm.request.body.update({a: 1})".into(), ..Request::new("r") };
         let (c2, r2, _) = prepare(&Collection::default(), &r, &Ctx::default()).unwrap();
-        let (_, headers, body) = r2.wire(&c2).unwrap();
+        let crate::model::Wire { headers, body, .. } = r2.wire(&c2).unwrap();
         assert_eq!(body, r#"{"a":1}"#);
         assert!(headers.contains(&("Content-Type".into(), "application/json".into())));
         let r = Request { pre_script: "pm.request.body.raw = 'hi'".into(), ..r };

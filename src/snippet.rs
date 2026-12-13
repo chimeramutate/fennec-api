@@ -1,6 +1,8 @@
 //! A request as code to send it, in the languages Postman's Code snippet
 //! offers most: the method, url, headers and body as they would go out.
 
+use crate::model::{Payload, file_name};
+
 pub const LANGS: [&str; 12] = [
     "cURL",
     "HTTP",
@@ -60,8 +62,15 @@ fn title(method: &str) -> String {
     c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
 }
 
-/// The request in `lang`, one of `LANGS`.
-pub fn code(lang: &str, method: &str, url: &str, headers: &[(String, String)], body: &str) -> String {
+/// The request in `lang`, one of `LANGS`. A form-data or file body is
+/// written out in cURL, HTTP, JavaScript and Python; the others say so.
+pub fn code(lang: &str, method: &str, url: &str, headers: &[(String, String)], body: &str, payload: Option<&Payload>) -> String {
+    if let Some(p) = payload {
+        return with_payload(lang, method, url, headers, p).unwrap_or_else(|| {
+            let mark = if lang.starts_with("Ruby") { "#" } else { "//" };
+            format!("{mark} The form-data or file body is in the cURL, HTTP, JavaScript - Fetch and Python - Requests snippets.\n{}", code(lang, method, url, headers, "", None))
+        });
+    }
     let content_type = headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.as_str());
     let has_body = !body.is_empty();
     let lines = |f: &dyn Fn(&str, &str) -> String| headers.iter().map(|(n, v)| f(n, v)).collect::<Vec<_>>();
@@ -211,6 +220,97 @@ pub fn code(lang: &str, method: &str, url: &str, headers: &[(String, String)], b
     }
 }
 
+/// A form-data or file body in the languages that write one out simply.
+/// Files go by name only: their folders name the user.
+fn with_payload(lang: &str, method: &str, url: &str, headers: &[(String, String)], payload: &Payload) -> Option<String> {
+    let lines = |f: &dyn Fn(&str, &str) -> String| headers.iter().map(|(n, v)| f(n, v)).collect::<Vec<_>>();
+    let empty = Vec::new();
+    let (parts, file) = match payload {
+        Payload::Parts(parts) => (parts, None),
+        Payload::File(path) => (&empty, Some(file_name(path))),
+    };
+    Some(match lang {
+        "cURL" => {
+            let mut out = format!("curl --location{} {}", if method == "GET" { String::new() } else { format!(" --request {method}") }, shell(url));
+            for (n, v) in headers {
+                out += &format!(" \\\n--header {}", shell(&format!("{n}: {v}")));
+            }
+            for (n, v, is_file) in parts {
+                let value = if *is_file { format!("{n}=@\"{}\"", file_name(v)) } else { format!("{n}={v}") };
+                out += &format!(" \\\n--form {}", shell(&value));
+            }
+            if let Some(f) = file {
+                out += &format!(" \\\n--data-binary {}", shell(&format!("@{f}")));
+            }
+            out
+        }
+        "HTTP" => {
+            let (_, host, path) = self::parts(url);
+            let mut out = format!("{method} {path} HTTP/1.1\nHost: {host}\n");
+            for (n, v) in headers {
+                out += &format!("{n}: {v}\n");
+            }
+            match file {
+                Some(f) => out += &format!("Content-Type: application/octet-stream\n\n(the bytes of {f})"),
+                None => {
+                    let b = "----PortixBoundary";
+                    out += &format!("Content-Type: multipart/form-data; boundary={b}\n");
+                    for (n, v, is_file) in parts {
+                        out += &if *is_file { format!("\n--{b}\nContent-Disposition: form-data; name=\"{n}\"; filename=\"{}\"\nContent-Type: application/octet-stream\n\n(the bytes of {0})", file_name(v)) } else { format!("\n--{b}\nContent-Disposition: form-data; name=\"{n}\"\n\n{v}") };
+                    }
+                    out += &format!("\n--{b}--\n");
+                }
+            }
+            out
+        }
+        "JavaScript - Fetch" => {
+            let mut out = String::new();
+            if !headers.is_empty() {
+                out += "const myHeaders = new Headers();\n";
+                out += &lines(&|n, v| format!("myHeaders.append({}, {});\n", q(n), q(v))).concat();
+                out += "\n";
+            }
+            match file {
+                Some(f) => out += &format!("// {f}, from an <input type=\"file\">\nconst body = fileInput.files[0];\n\n"),
+                None => {
+                    out += "const body = new FormData();\n";
+                    for (n, v, is_file) in parts {
+                        out += &if *is_file { format!("body.append({}, fileInput.files[0], {});\n", q(n), q(file_name(v))) } else { format!("body.append({}, {});\n", q(n), q(v)) };
+                    }
+                    out += "\n";
+                }
+            }
+            out += &format!("const requestOptions = {{\n  method: {},\n", q(method));
+            if !headers.is_empty() {
+                out += "  headers: myHeaders,\n";
+            }
+            out += "  body: body,\n  redirect: \"follow\"\n};\n\n";
+            out + &format!("fetch({}, requestOptions)\n  .then((response) => response.text())\n  .then((result) => console.log(result))\n  .catch((error) => console.error(error));", q(url))
+        }
+        "Python - Requests" => {
+            let mut out = format!("import requests\n\nurl = {}\n\n", q(url));
+            let call = match file {
+                Some(f) => {
+                    out += &format!("payload = open({}, \"rb\")\n", q(f));
+                    "data=payload"
+                }
+                None => {
+                    let texts: Vec<String> = parts.iter().filter(|p| !p.2).map(|(n, v, _)| format!("  {}: {}", q(n), q(v))).collect();
+                    let files: Vec<String> = parts.iter().filter(|p| p.2).map(|(n, v, _)| format!("  ({}, ({}, open({1}, \"rb\"), \"application/octet-stream\"))", q(n), q(file_name(v)))).collect();
+                    out += &format!("payload = {{\n{}\n}}\nfiles = [\n{}\n]\n", texts.join(",\n"), files.join(",\n"));
+                    "data=payload, files=files"
+                }
+            };
+            out += "headers = {";
+            if !headers.is_empty() {
+                out += &format!("\n{}\n", lines(&|n, v| format!("  {}: {}", q(n), q(v))).join(",\n"));
+            }
+            out + &format!("}}\n\nresponse = requests.request({}, url, headers=headers, {call})\n\nprint(response.text)", q(method))
+        }
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,16 +323,16 @@ mod tests {
     fn curl_quotes_for_the_shell() {
         let headers = [h("Content-Type", "application/json")];
         assert_eq!(
-            code("cURL", "POST", "https://api.test/u?a=1", &headers, "{\"n\":\"it's\"}"),
+            code("cURL", "POST", "https://api.test/u?a=1", &headers, "{\"n\":\"it's\"}", None),
             "curl --location --request POST 'https://api.test/u?a=1' \\\n--header 'Content-Type: application/json' \\\n--data '{\"n\":\"it'\\''s\"}'"
         );
-        assert_eq!(code("cURL", "GET", "http://x", &[], ""), "curl --location 'http://x'");
+        assert_eq!(code("cURL", "GET", "http://x", &[], "", None), "curl --location 'http://x'");
     }
 
     #[test]
     fn http_names_the_host_and_path() {
-        assert_eq!(code("HTTP", "GET", "https://api.test:8080/u?a=1", &[h("A", "b")], ""), "GET /u?a=1 HTTP/1.1\nHost: api.test:8080\nA: b\n");
-        assert!(code("HTTP", "GET", "https://api.test", &[], "").starts_with("GET / HTTP/1.1\nHost: api.test\n"));
+        assert_eq!(code("HTTP", "GET", "https://api.test:8080/u?a=1", &[h("A", "b")], "", None), "GET /u?a=1 HTTP/1.1\nHost: api.test:8080\nA: b\n");
+        assert!(code("HTTP", "GET", "https://api.test", &[], "", None).starts_with("GET / HTTP/1.1\nHost: api.test\n"));
     }
 
     #[test]
@@ -240,17 +340,30 @@ mod tests {
         let headers = [h("Content-Type", "application/json"), h("Authorization", "Bearer t")];
         let body = "{\"a\":\"x\\ty#{z}$w\"}";
         for lang in LANGS {
-            let c = code(lang, "POST", "https://api.test/u", &headers, body);
+            let c = code(lang, "POST", "https://api.test/u", &headers, body, None);
             assert!(c.contains("api.test"), "{lang}: {c}");
             assert!(c.contains("Bearer t"), "{lang}: {c}");
         }
-        let go = code("Go - Native", "GET", "https://x", &[], "");
+        let go = code("Go - Native", "GET", "https://x", &[], "", None);
         assert!(go.contains("http.NewRequest(method, url, nil)") && !go.contains("strings"), "{go}");
-        assert!(code("Ruby - Net::HTTP", "POST", "https://x", &[], body).contains("\\#{z}"));
-        assert!(code("Swift - URLSession", "POST", "https://x", &[], "a\u{1}b").contains("\"a\\u{1}b\""));
-        assert!(code("PHP - cURL", "POST", "https://x", &[], "it's").contains("'it\\'s'"));
-        let cs = code("C# - HttpClient", "POST", "https://x", &headers, body);
+        assert!(code("Ruby - Net::HTTP", "POST", "https://x", &[], body, None).contains("\\#{z}"));
+        assert!(code("Swift - URLSession", "POST", "https://x", &[], "a\u{1}b", None).contains("\"a\\u{1}b\""));
+        assert!(code("PHP - cURL", "POST", "https://x", &[], "it's", None).contains("'it\\'s'"));
+        let cs = code("C# - HttpClient", "POST", "https://x", &headers, body, None);
         assert!(!cs.contains("Headers.Add(\"Content-Type\"") && cs.contains("\"application/json\")"), "{cs}");
-        assert!(code("Java - OkHttp", "POST", "https://x", &[], "").contains(".method(\"POST\", body)"));
+        assert!(code("Java - OkHttp", "POST", "https://x", &[], "", None).contains(".method(\"POST\", body)"));
+    }
+
+    #[test]
+    fn form_data_and_files_go_by_name() {
+        let parts = Payload::Parts(vec![("note".into(), "hi".into(), false), ("doc".into(), "/Users/x/a.pdf".into(), true)]);
+        let curl = code("cURL", "POST", "https://x/up", &[], "", Some(&parts));
+        assert!(curl.contains("--form 'note=hi'") && curl.contains("--form 'doc=@\"a.pdf\"'") && !curl.contains("/Users"), "{curl}");
+        let py = code("Python - Requests", "POST", "https://x/up", &[], "", Some(&parts));
+        assert!(py.contains("open(\"a.pdf\", \"rb\")") && py.contains("files=files"), "{py}");
+        assert!(code("JavaScript - Fetch", "POST", "https://x", &[], "", Some(&parts)).contains("body.append(\"doc\", fileInput.files[0], \"a.pdf\")"));
+        assert!(code("HTTP", "POST", "https://x", &[], "", Some(&Payload::File("/a/b.bin".into()))).ends_with("(the bytes of b.bin)"));
+        assert!(code("cURL", "POST", "https://x", &[], "", Some(&Payload::File("/a/b.bin".into()))).contains("--data-binary '@b.bin'"));
+        assert!(code("Go - Native", "POST", "https://x", &[], "", Some(&parts)).starts_with("// The form-data"));
     }
 }

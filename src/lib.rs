@@ -42,7 +42,7 @@ mod glue {
     const SHOWN: usize = 1 << 20;
     /// The body kinds as their radios say them, in Postman's words.
     /// The body radios, as Postman shows them; raw has a language beside it.
-    const BODY_CHOICES: [&str; 3] = ["none", "x-www-form-urlencoded", "raw"];
+    const BODY_CHOICES: [&str; 5] = ["none", "form-data", "x-www-form-urlencoded", "raw", "binary"];
 
     #[derive(Default)]
     struct Answer {
@@ -427,6 +427,91 @@ mod glue {
         Node::Pairs { id: id.into(), rows, key_label: key_label.into(), value_label: "Value".into() }
     }
 
+    /// Files that came in by path, from a cURL command or a Postman file:
+    /// Portix sends only files chosen in its dialog, so they are asked for again.
+    fn choose_again(requests: &[Request]) -> String {
+        let names: Vec<&str> = requests.iter().flat_map(|r| r.files.iter().map(|f| f.value.as_str()).chain((!r.file.is_empty()).then_some(r.file.as_str()))).filter(|p| !p.is_empty()).map(model::file_name).collect();
+        if names.is_empty() { String::new() } else { format!(" Choose {} again in the Body tab before sending.", names.join(", ")) }
+    }
+
+    /// One field sent as `id` on each change. A form's field keeps the focus
+    /// where it is when the page is drawn again, as an `Input` does not.
+    fn one_field(id: &str, name: &str, value: &str) -> Node {
+        Node::Form { id: id.into(), fields: vec![field(name, "", value)], submit: String::new(), inline: true, change: Some(id.into()) }
+    }
+
+    fn quiet(text: &str) -> Node {
+        Node::Label { text: text.into(), style: Style { text_size: Some(TextSize::Xs), text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] }
+    }
+
+    /// A × that sends `click` with `value`.
+    fn drop_button(click: &str, value: &str, tip: &str) -> Node {
+        Node::Box {
+            style: Style { padding_x: 4., padding_y: 4., radius: 4., hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() },
+            children: vec![Node::Icon { name: "close".into(), color: Some(Token::Muted), size: Some(14.) }],
+            click: Some(click.into()),
+            value: value.into(),
+            copy: None,
+            tip: Some(tip.into()),
+            keys: vec![],
+            pick: None,
+        }
+    }
+
+    /// A file's name as a field shows it, read only: its folders name the user.
+    fn file_chip(path: &str) -> Node {
+        let style = Style { grow: true, direction: Direction::Row, align: Some(Place::Center), height: Some(36.), padding_x: 10., radius: 6., border: Some(Token::Border), mono: true, text_size: Some(TextSize::Sm), ..Style::default() };
+        bx(style, vec![label_node(model::file_name(path))], None, "")
+    }
+
+    /// form-data's files under its text fields: each a key and the file's name.
+    fn file_rows(files: &[Kv]) -> Vec<Node> {
+        // Under the fields' Key and Value columns: a gap where their tick boxes are.
+        let row = Style { direction: Direction::Row, align: Some(Place::Center), gap: 10., full_width: true, ..Style::default() };
+        let tick = || bx(Style { width: Some(17.), ..Style::default() }, vec![], None, "");
+        let mut out = vec![bx(Style { padding_y: 4., ..row.clone() }, vec![tick(), quiet("Files, sent after the fields above")], None, "")];
+        for (i, f) in files.iter().enumerate() {
+            let id = format!("file-key-{i}");
+            let key = bx(Style { grow: true, ..Style::default() }, vec![one_field(&id, "key", &f.key)], None, "");
+            out.push(bx(row.clone(), vec![tick(), key, file_chip(&f.value), drop_button("file-drop", &i.to_string(), "Leave this file out")], None, ""));
+        }
+        out.push(bx(row, vec![tick(), Node::File { id: "file-add".into(), label: "Add file".into(), read: false }], None, ""));
+        out
+    }
+
+    /// binary's file, and how it goes.
+    fn binary_rows(file: &str) -> Vec<Node> {
+        let row = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., full_width: true, ..Style::default() };
+        let chosen = if file.is_empty() { quiet("No file chosen.") } else { file_chip(file) };
+        let label = if file.is_empty() { "Choose file" } else { "Change file" };
+        vec![
+            bx(row, vec![Node::File { id: "binary-file".into(), label: label.into(), read: false }, chosen], None, ""),
+            quiet("Sent as it is, as application/octet-stream unless a Content-Type header says otherwise. At most 100 MB."),
+        ]
+    }
+
+    /// The Settings tab: each setting with what it does, as Postman lists them.
+    fn settings_rows(s: &model::Settings) -> Vec<Node> {
+        let item = |title: &str, about: &str, control: Node| {
+            let text = bx(Style { grow: true, gap: 2., ..Style::default() }, vec![Node::Label { text: title.into(), style: Style { text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] }, quiet(about)], None, "");
+            let control = bx(Style { width: Some(260.), ..Style::default() }, vec![control], None, "");
+            bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 16., full_width: true, padding_y: 10., ..Style::default() }, vec![text, control], None, "")
+        };
+        let on_off = |id: &str, on: bool| Node::Choice { id: id.into(), options: vec!["On".into(), "Off".into()], selected: Some(if on { "On" } else { "Off" }.into()) };
+        let input = |id: &str, value: String| one_field(id, id, &value);
+        let timeout = if s.timeout_ms == 0 { String::new() } else { s.timeout_ms.to_string() };
+        let mut out = vec![
+            item("Request timeout", "Milliseconds to wait for the whole answer. Empty waits 30 s; at most 600000.", input("timeout", timeout)),
+            item("Follow redirects", "Off shows a 3xx answer as it is, with its Location and cookies.", on_off("follow-redirects", s.follow_redirects)),
+            item("Verify SSL certificates", "Off accepts any certificate, for a server with its own.", on_off("verify-tls", s.verify_tls)),
+            item("Proxy", "An http:// or https:// proxy for this request, as http://proxy.example.com:8080. Empty sends direct.", input("proxy", s.proxy.clone())),
+        ];
+        if !s.verify_tls {
+            out.push(Node::text("Certificates are not checked: anyone between you and the server can read and change this request and its answer.", TextStyle::Error));
+        }
+        out
+    }
+
     fn field(name: &str, label: &str, value: &str) -> Field {
         Field { name: name.into(), label: label.into(), value: value.into(), ..Default::default() }
     }
@@ -453,10 +538,10 @@ mod glue {
     }
 
     /// The request tabs for a kind of request.
-    fn request_tabs(kind: Kind) -> [&'static str; 5] {
+    fn request_tabs(kind: Kind) -> [&'static str; 6] {
         match kind {
-            Kind::Http => ["params", "body", "headers", "auth", "scripts"],
-            Kind::Graphql => ["query", "variables", "headers", "auth", "scripts"],
+            Kind::Http => ["params", "body", "headers", "auth", "scripts", "settings"],
+            Kind::Graphql => ["query", "variables", "headers", "auth", "scripts", "settings"],
         }
     }
 
@@ -474,16 +559,28 @@ mod glue {
     /// what came back, red when it failed or the status is 400 or more.
     fn fetch(c: &Collection, r: &Request, jar: &[cookies::Cookie]) -> Result<Answer, String> {
         let method = if r.kind == Kind::Graphql { "POST".to_owned() } else { r.method.clone() };
-        let (url, mut headers, body) = r.wire(c).inspect_err(|e| host::error(e))?;
+        let model::Wire { url, mut headers, body, payload } = r.wire(c).inspect_err(|e| host::error(e))?;
         // The jar's cookies for the site, unless the request names its own.
         if let Some(cookie) = cookies::header(jar, &url, now()).filter(|_| !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("cookie"))) {
             headers.push(("Cookie".into(), cookie));
         }
         let shown = |hs: &[(String, String)]| hs.iter().map(|(n, v)| format!("\n  {n}: {v}")).collect::<String>();
-        let sent = format!("Request headers{}\n\nRequest body\n{body}", shown(&headers));
+        // Files by their names only: a path names the user.
+        let shown_body = match &payload {
+            Some(model::Payload::Parts(parts)) => parts.iter().map(|(n, v, file)| if *file { format!("{n}: {}", model::file_name(v)) } else { format!("{n}: {v}") }).collect::<Vec<_>>().join("\n"),
+            Some(model::Payload::File(path)) => model::file_name(path).to_owned(),
+            None => body.clone(),
+        };
+        let sent = format!("Request headers{}\n\nRequest body\n{shown_body}", shown(&headers));
         let line = format!("{method} {url}");
         let wire = http::Request { method, url: url.clone(), headers: headers.into_iter().map(|(name, value)| http::Header { name, value }).collect(), body };
-        let answer = http::send(&wire).map(|a| Answer {
+        let s = &r.settings;
+        let settings = http::Settings { timeout_ms: s.timeout_ms, follow_redirects: s.follow_redirects, verify_tls: s.verify_tls, proxy: s.proxy.trim().to_owned() };
+        let payload = payload.map(|p| match p {
+            model::Payload::Parts(parts) => http::Payload::Parts(parts.into_iter().map(|(name, value, file)| http::Part { name, value, file }).collect()),
+            model::Payload::File(path) => http::Payload::File(path),
+        });
+        let answer = http::send_with(&wire, &settings, payload.as_ref()).map(|a| Answer {
             url,
             status: a.status,
                 millis: a.millis,
@@ -594,7 +691,7 @@ mod glue {
     /// What Copy keeps for Paste.
     #[derive(Clone)]
     enum Clip {
-        Request(Request),
+        Request(Box<Request>),
         /// A collection or folder: its name, its requests and its folders' scripts, with the folders inside it.
         Folder(String, Vec<Request>, Vec<Folder>),
     }
@@ -881,6 +978,7 @@ mod glue {
             match postman::import(text) {
                 Ok((c, left_out)) => {
                     let (name, count, scripts) = (c.name.clone(), c.requests.len(), c.script_count());
+                    let choose = choose_again(&c.requests);
                     let ci = self.add(c);
                     self.vetting = (scripts > 0).then_some(ci);
                     self.open(if count > 0 { Open::Request(ci, 0) } else { Open::Settings(ci) });
@@ -888,7 +986,7 @@ mod glue {
                     if !left_out.is_empty() {
                         said += &format!(" Left out, as this extension has no place for them: {}.", left_out.join(", "));
                     }
-                    self.notice = Some((said, false));
+                    self.notice = Some((said + &choose, false));
                 }
                 Err(e) => self.notice = Some((format!("Could not import: {e}"), true)),
             }
@@ -1312,6 +1410,8 @@ mod glue {
                         "body" => "Body".into(),
                         "headers" => count("Headers", r.headers.iter().filter(|h| h.on).count()),
                         "auth" => "Auth".into(),
+                        "settings" if !r.settings.plain() => "Settings \u{2022}".into(),
+                        "settings" => "Settings".into(),
                         "scripts" if !r.pre_script.trim().is_empty() || !r.post_script.trim().is_empty() => "Scripts \u{2022}".into(),
                         "scripts" => "Scripts".into(),
                         "query" => "Query".into(),
@@ -1335,7 +1435,9 @@ mod glue {
                     let raw = r.body_mode.raw();
                     let selected = match r.body_mode {
                         BodyMode::None => "none",
+                        BodyMode::Multipart => "form-data",
                         BodyMode::Form => "x-www-form-urlencoded",
+                        BodyMode::File => "binary",
                         _ => "raw",
                     };
                     let mut line = vec![Node::Choice { id: "body-mode".into(), options, selected: Some(selected.into()) }];
@@ -1368,9 +1470,15 @@ mod glue {
                     match r.body_mode {
                         BodyMode::None => left.push(Node::text("This request has no body.", TextStyle::Muted)),
                         BodyMode::Form => left.push(pairs("form", &r.form, "Key")),
+                        BodyMode::Multipart => {
+                            left.push(pairs("form-data", &r.form_data, "Key"));
+                            left.extend(file_rows(&r.files));
+                        }
+                        BodyMode::File => left.extend(binary_rows(&r.file)),
                         _ => left.push(live("body", vec![Field { multiline: true, wrap: true, ..field("body", "", &r.body) }])),
                     }
                 }
+                "settings" => left.extend(settings_rows(&r.settings)),
                 "scripts" => script_editor(&mut left, self.script_phase, "", &r.pre_script, &r.post_script),
                 "query" => left.push(live("query", vec![Field { multiline: true, wrap: true, ..field("query", "", &r.query) }])),
                 "variables" => left.push(live("variables", vec![Field { multiline: true, wrap: true, ..field("variables", "Variables, as JSON", &r.variables) }])),
@@ -1384,7 +1492,7 @@ mod glue {
         fn code_panel(&self, c: &Collection, r: &Request) -> Vec<Node> {
             let method = if r.kind == Kind::Graphql { "POST".to_owned() } else { r.method.clone() };
             let code = match r.wire(&c.resolved(self.env())) {
-                Ok((url, headers, body)) => snippet::code(&self.code_lang, &method, &url, &headers, &body),
+                Ok(w) => snippet::code(&self.code_lang, &method, &w.url, &w.headers, &w.body, w.payload.as_ref()),
                 Err(e) => e,
             };
             let copy = Node::Box {
@@ -1477,6 +1585,12 @@ mod glue {
             if at == "headers" {
                 let rows = a.headers.iter().enumerate().map(|(i, (n, v))| Row { id: i.to_string(), cells: vec![n.clone(), v.clone()], status: None }).collect();
                 right.push(Node::Table { id: "answer-headers".into(), columns: vec!["Header".into(), "Value".into()], rows, selected: None, search: None, checked: None, copy: true });
+                return right;
+            }
+            if a.body.is_empty() {
+                // A redirect, a 204 or a HEAD: say so rather than draw an empty box.
+                let location = a.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("location")).map(|(_, v)| format!(" It points to {v}."));
+                right.push(Node::text(format!("The answer has no body.{}", location.unwrap_or_default()), TextStyle::Muted));
                 return right;
             }
             let mut body = model::pretty(&a.body);
@@ -1795,9 +1909,10 @@ mod glue {
                 // A cURL command pasted into the address fills the whole request, as in Postman.
                 "url" | "send" if text("url").trim_start().starts_with("curl ") => match curl::parse(&text("url")) {
                     Some((new, left_out)) => {
-                        self.edit(|r| *r = Request { name: r.name.clone(), folder: std::mem::take(&mut r.folder), pre_script: std::mem::take(&mut r.pre_script), post_script: std::mem::take(&mut r.post_script), examples: std::mem::take(&mut r.examples), ..new });
+                        self.edit(|r| *r = Request { name: r.name.clone(), folder: std::mem::take(&mut r.folder), pre_script: std::mem::take(&mut r.pre_script), post_script: std::mem::take(&mut r.post_script), examples: std::mem::take(&mut r.examples), ..new.clone() });
                         let note = if left_out.is_empty() { String::new() } else { format!(" Left out: {}.", left_out.join(", ")) };
-                        self.notice = Some((format!("Filled in from the cURL command.{note}"), false));
+                        let choose = choose_again(std::slice::from_ref(&new));
+                        self.notice = Some((format!("Filled in from the cURL command.{note}{choose}"), false));
                     }
                     None => self.notice = Some(("That cURL command has no address to send to.".into(), true)),
                 },
@@ -1812,7 +1927,9 @@ mod glue {
                 "auth-edit" => self.edit(|r| r.auth = auth_from(&r.auth)),
                 "body-mode" => self.edit(|r| {
                     r.body_mode = match value {
+                        "form-data" => BodyMode::Multipart,
                         "x-www-form-urlencoded" => BodyMode::Form,
+                        "binary" => BodyMode::File,
                         "raw" if r.body_mode.raw().is_some() => r.body_mode,
                         "raw" => BodyMode::Json,
                         _ => BodyMode::None,
@@ -1828,9 +1945,30 @@ mod glue {
                 "body-lang" => self.edit(|r| r.body_mode = model::RAW.iter().find(|m| m.1 == value).map_or(BodyMode::Json, |m| m.0)),
                 "body" => self.edit(|r| r.body = text("body")),
                 "form" => self.edit(|r| r.form = rows()),
+                "form-data" => self.edit(|r| r.form_data = rows()),
+                "file-add" => self.edit(|r| r.files.push(Kv::new("file", value))),
+                "file-drop" => self.edit(|r| {
+                    if let Some(i) = value.parse::<usize>().ok().filter(|i| *i < r.files.len()) {
+                        r.files.remove(i);
+                    }
+                }),
+                k if k.starts_with("file-key-") => {
+                    let i = k["file-key-".len()..].parse::<usize>().unwrap_or(usize::MAX);
+                    let key = text("key");
+                    self.edit(|r| {
+                        if let Some(f) = r.files.get_mut(i) {
+                            f.key = key;
+                        }
+                    })
+                }
+                "binary-file" => self.edit(|r| r.file = value.to_owned()),
+                "timeout" => self.edit(|r| r.settings.timeout_ms = text("timeout").trim().parse::<u32>().map_or(0, |ms| ms.min(600_000))),
+                "proxy" => self.edit(|r| r.settings.proxy = text("proxy").trim().to_owned()),
+                "follow-redirects" => self.edit(|r| r.settings.follow_redirects = value == "On"),
+                "verify-tls" => self.edit(|r| r.settings.verify_tls = value == "On"),
                 "query" => self.edit(|r| r.query = text("query")),
                 "variables" => self.edit(|r| r.variables = text("variables")),
-                "tab" => self.tab = ["params", "body", "headers", "auth", "scripts", "query", "variables"].into_iter().find(|t| *t == value).unwrap_or("params"),
+                "tab" => self.tab = ["params", "body", "headers", "auth", "scripts", "query", "variables", "settings"].into_iter().find(|t| *t == value).unwrap_or("params"),
                 "answer" => self.answer_tab = ["headers", "tests", "cookies"].into_iter().find(|t| *t == value).unwrap_or("body"),
                 "script-phase" => self.script_phase = if value == "Post-response" { "post" } else { "pre" },
                 "pre-script" => self.edit(|r| r.pre_script = text("script")),
@@ -1888,7 +2026,7 @@ mod glue {
                             self.save(ci);
                             self.open(Open::Request(ci, ri + 1));
                         }
-                        (Some(Item::Request(ci, ri)), "Copy") => self.clip = Some(Clip::Request(self.collections[ci].1.requests[ri].clone())),
+                        (Some(Item::Request(ci, ri)), "Copy") => self.clip = Some(Clip::Request(Box::new(self.collections[ci].1.requests[ri].clone()))),
                         (Some(Item::Collection(ci)), "Copy") => {
                             // Pasted it is a folder, so the collection's scripts become that folder's.
                             let c = &self.collections[ci].1;
@@ -1906,7 +2044,7 @@ mod glue {
                                 Some(Clip::Folder(name, requests, folders)) => self.paste(ci, at, name, requests, folders),
                                 Some(Clip::Request(mut r)) => {
                                     r.folder = at;
-                                    self.collections[ci].1.requests.push(r);
+                                    self.collections[ci].1.requests.push(*r);
                                     self.save(ci);
                                     self.open(Open::Request(ci, self.collections[ci].1.requests.len() - 1));
                                 }
