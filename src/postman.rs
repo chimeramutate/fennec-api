@@ -1,11 +1,11 @@
 //! Postman collections (format v2.0 and v2.1) in and out.
 //!
 //! What this extension has no place for is left out on import and said so:
-//! folder scripts, file uploads and auth other than Bearer, Basic and API key.
+//! file uploads and auth other than Bearer, Basic and API key.
 
 use serde_json::{Value, json};
 
-use crate::model::{Auth, BodyMode, Collection, Kind, Kv, RAW, Request};
+use crate::model::{Auth, BodyMode, Collection, Environment, Folder, Kind, Kv, RAW, Request};
 
 const SCHEMA: &str = "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
 
@@ -26,22 +26,42 @@ pub fn import(text: &str) -> Result<(Collection, Vec<String>), String> {
         a => a,
     };
     (c.pre_script, c.post_script) = (script(v, "prerequest"), script(v, "test"));
-    items(list(v, "item"), &[], None, &mut c.requests, &mut left_out);
+    items(list(v, "item"), &[], None, &mut c, &mut left_out);
     left_out.dedup();
     Ok((c, left_out))
 }
 
-fn items(found: &[Value], folder: &[String], folder_auth: Option<&Auth>, out: &mut Vec<Request>, left_out: &mut Vec<String>) {
+/// The environment in a Postman environment file, or None when it is not one.
+pub fn environment(text: &str) -> Option<Environment> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    // An export from Postman's API wraps it: {"environment": {...}}.
+    let v = v.get("environment").unwrap_or(&v);
+    if v.get("info").is_some() || !v["values"].is_array() || !(v["_postman_variable_scope"] == "environment" || v.get("name").is_some()) {
+        return None;
+    }
+    let variables = list(v, "values")
+        .iter()
+        .filter_map(|x| {
+            let mut kv = kv(x, "key")?;
+            kv.on = x["enabled"].as_bool().unwrap_or(true);
+            Some(kv)
+        })
+        .collect();
+    Some(Environment { name: str_of(v, "name").unwrap_or("Imported").to_owned(), variables })
+}
+
+fn items(found: &[Value], folder: &[String], folder_auth: Option<&Auth>, c: &mut Collection, left_out: &mut Vec<String>) {
     for item in found {
         let name = str_of(item, "name").unwrap_or("Untitled").to_owned();
         let Some(r) = item.get("request") else {
-            if !script(item, "prerequest").is_empty() || !script(item, "test").is_empty() {
-                left_out.push("folder scripts".into());
-            }
             // A folder: its own auth, if it has one, for what is in it.
             let own = item.get("auth").map(|a| auth(Some(a), left_out)).filter(|a| *a != Auth::Inherit);
             let inner: Vec<String> = folder.iter().cloned().chain([name]).collect();
-            items(list(item, "item"), &inner, own.as_ref().or(folder_auth), out, left_out);
+            let (pre_script, post_script) = (script(item, "prerequest"), script(item, "test"));
+            if !pre_script.is_empty() || !post_script.is_empty() {
+                c.folders.push(Folder { path: inner.clone(), pre_script, post_script });
+            }
+            items(list(item, "item"), &inner, own.as_ref().or(folder_auth), c, left_out);
             continue;
         };
         let mut req = request(name, folder, r, left_out);
@@ -49,7 +69,7 @@ fn items(found: &[Value], folder: &[String], folder_auth: Option<&Auth>, out: &m
         if let (Auth::Inherit, Some(a)) = (&req.auth, folder_auth) {
             req.auth = a.clone();
         }
-        out.push(req);
+        c.requests.push(req);
     }
 }
 
@@ -151,11 +171,15 @@ pub fn export(c: &Collection) -> String {
     let mut root: Vec<Value> = Vec::new();
     for r in &c.requests {
         let mut level = &mut root;
-        for f in &r.folder {
+        for (n, f) in r.folder.iter().enumerate() {
             let at = match level.iter().position(|v| v.get("request").is_none() && str_of(v, "name") == Some(f)) {
                 Some(at) => at,
                 None => {
-                    level.push(json!({ "name": f, "item": [] }));
+                    let mut folder = json!({ "name": f, "item": [] });
+                    if let Some(e) = c.folders.iter().find(|x| x.path == r.folder[..=n]).and_then(|x| events(&x.pre_script, &x.post_script)) {
+                        folder["event"] = e;
+                    }
+                    level.push(folder);
                     level.len() - 1
                 }
             };
@@ -339,10 +363,25 @@ mod tests {
     }
 
     #[test]
-    fn folder_scripts_are_left_out_and_said() {
+    fn folder_scripts_import_and_export_back() {
         let text = r#"{"info":{"name":"S","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
-          "item":[{"name":"F","event":[{"listen":"test","script":{"exec":["x"]}}],"item":[]}]}"#;
-        assert_eq!(import(text).unwrap().1, vec!["folder scripts".to_owned()]);
+          "item":[{"name":"F","event":[{"listen":"prerequest","script":{"exec":["a"]}}],"item":[
+            {"name":"G","event":[{"listen":"test","script":{"exec":["b"]}}],"item":[{"name":"r","request":{"method":"GET","url":"http://x"}}]}]}]}"#;
+        let (c, left_out) = import(text).unwrap();
+        assert!(left_out.is_empty());
+        let f = |path: &[&str], pre: &str, post: &str| Folder { path: path.iter().map(|p| p.to_string()).collect(), pre_script: pre.into(), post_script: post.into() };
+        assert_eq!(c.folders, vec![f(&["F"], "a", ""), f(&["F", "G"], "", "b")]);
+        assert_eq!(import(&export(&c)).unwrap().0, c);
+    }
+
+    #[test]
+    fn reads_a_postman_environment_and_nothing_else() {
+        let text = r#"{"id":"1","name":"Dev","values":[{"key":"base","value":"http://x","enabled":true},{"key":"off","value":"1","enabled":false},{"key":"n","value":3}],"_postman_variable_scope":"environment"}"#;
+        let e = environment(text).unwrap();
+        assert_eq!(e.name, "Dev");
+        assert_eq!(e.variables, vec![Kv::new("base", "http://x"), Kv { on: false, ..Kv::new("off", "1") }, Kv::new("n", "3")]);
+        assert!(environment(r#"{"info":{"name":"c"},"item":[]}"#).is_none());
+        assert!(environment("not json").is_none());
     }
 
     #[test]
