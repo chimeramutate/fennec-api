@@ -89,6 +89,11 @@ impl Collection {
     }
 
     /// As a request sees it: `env`'s variables over the collection's.
+    /// As it goes to a file: its secret variables' values left out.
+    pub fn stored(&self) -> Collection {
+        Collection { variables: bare(&self.variables), ..self.clone() }
+    }
+
     pub fn resolved(&self, env: Option<&Environment>) -> Collection {
         let mut c = self.clone();
         for v in env.iter().flat_map(|e| &e.variables).filter(|v| v.on) {
@@ -103,7 +108,9 @@ impl Collection {
     // ponytail: with an environment in use, an unset name stays; drop it when scripts need unset there.
     pub fn take_back(&mut self, env: Option<&mut Environment>, vars: Vec<Kv>) {
         let Some(env) = env else {
-            self.variables = vars;
+            // A script's variables come back without their secret marks.
+            let secret: Vec<String> = self.variables.iter().filter(|v| v.secret).map(|v| v.key.clone()).collect();
+            self.variables = vars.into_iter().map(|v| Kv { secret: secret.contains(&v.key), ..v }).collect();
             return;
         };
         for v in vars {
@@ -168,6 +175,14 @@ pub struct Kv {
     pub value: String,
     #[serde(default = "yes")]
     pub on: bool,
+    /// A variable whose value is kept in the keychain, never in the file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
+}
+
+/// `vars` with their secret values left out, as they go to a file.
+pub fn bare(vars: &[Kv]) -> Vec<Kv> {
+    vars.iter().map(|v| if v.secret { Kv { value: String::new(), ..v.clone() } } else { v.clone() }).collect()
 }
 
 fn yes() -> bool {
@@ -176,7 +191,7 @@ fn yes() -> bool {
 
 impl Kv {
     pub fn new(key: &str, value: &str) -> Kv {
-        Kv { key: key.into(), value: value.into(), on: true }
+        Kv { key: key.into(), value: value.into(), on: true, secret: false }
     }
 }
 
@@ -477,7 +492,7 @@ impl Request {
     pub fn filled(&self, vars: &[Kv]) -> Request {
         let vars: Vec<(String, String)> = vars.iter().filter(|v| v.on).map(|v| (v.key.clone(), v.value.clone())).collect();
         let f = |s: &str| fill(s, &vars);
-        let rows = |rows: &[Kv]| rows.iter().map(|k| Kv { key: f(&k.key), value: f(&k.value), on: k.on }).collect();
+        let rows = |rows: &[Kv]| rows.iter().map(|k| Kv { key: f(&k.key), value: f(&k.value), ..k.clone() }).collect();
         let auth = self.auth.filled(&f);
         Request { url: f(&self.url), params_off: rows(&self.params_off), headers: rows(&self.headers), form: rows(&self.form), form_data: rows(&self.form_data), files: rows(&self.files), body: f(&self.body), query: f(&self.query), variables: f(&self.variables), auth, ..self.clone() }
     }
@@ -776,6 +791,17 @@ pub fn short(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secret_value_stays_out_of_the_file_and_keeps_its_mark_through_a_script() {
+        let token = Kv { secret: true, ..Kv::new("token", "s3cret") };
+        let mut c = Collection { variables: vec![Kv::new("base", "http://x"), token.clone()], ..Default::default() };
+        let file = serde_json::to_string(&c.stored()).unwrap();
+        assert!(!file.contains("s3cret") && file.contains(r#""secret":true"#) && file.contains("http://x"));
+        assert!(!serde_json::to_string(&Kv::new("a", "b")).unwrap().contains("secret"), "plain rows read as before");
+        c.take_back(None, vec![Kv::new("base", "http://x"), Kv::new("token", "new")]);
+        assert_eq!(c.variables[1], Kv { value: "new".into(), ..token });
+    }
 
     #[test]
     fn short_puts_the_path_before_the_host() {
