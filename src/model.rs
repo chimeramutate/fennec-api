@@ -344,6 +344,21 @@ impl Request {
         self.params_off = params.into_iter().filter(|p| !p.on).collect();
     }
 
+    /// The request with the `{{variables}}` of `vars` that are on filled in,
+    /// others left as they are.
+    pub fn filled(&self, vars: &[Kv]) -> Request {
+        let vars: Vec<(String, String)> = vars.iter().filter(|v| v.on).map(|v| (v.key.clone(), v.value.clone())).collect();
+        let f = |s: &str| fill(s, &vars);
+        let rows = |rows: &[Kv]| rows.iter().map(|k| Kv { key: f(&k.key), value: f(&k.value), on: k.on }).collect();
+        let auth = match &self.auth {
+            Auth::Bearer { token } => Auth::Bearer { token: f(token) },
+            Auth::Basic { username, password } => Auth::Basic { username: f(username), password: f(password) },
+            Auth::ApiKey { key, value } => Auth::ApiKey { key: f(key), value: f(value) },
+            a => a.clone(),
+        };
+        Request { url: f(&self.url), params_off: rows(&self.params_off), headers: rows(&self.headers), form: rows(&self.form), body: f(&self.body), query: f(&self.query), variables: f(&self.variables), auth, ..self.clone() }
+    }
+
     /// What goes on the wire, with `{{variables}}` of `c` filled in: the
     /// headers on, the auth header and a content type when the body has one
     /// and no header names it. `Err` names the variables with no value.
@@ -382,6 +397,16 @@ fn graphql_body(query: &str, variables: &str) -> Result<String, String> {
         serde_json::from_str(variables).map_err(|e| format!("The variables are not valid JSON: {e}"))?
     };
     Ok(serde_json::json!({ "query": query, "variables": variables }).to_string())
+}
+
+/// A request as it was sent, kept in the history.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Sent {
+    /// Unix seconds.
+    pub at: u64,
+    pub request: Request,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
 }
 
 pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
@@ -591,9 +616,28 @@ pub fn natural(label: &str) -> Vec<(u64, String)> {
 }
 
 
+/// An address as History shows it: the path and query first, as they tell
+/// requests apart in a narrow list, then the host.
+pub fn short(url: &str) -> String {
+    let rest = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
+    match rest.find(['/', '?']) {
+        Some(at) if rest[at..] != *"/" => format!("{}  {}", &rest[at..], &rest[..at]),
+        Some(at) => rest[..at].to_owned(),
+        None => rest.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_puts_the_path_before_the_host() {
+        assert_eq!(short("http://127.0.0.1:8765/login"), "/login  127.0.0.1:8765");
+        assert_eq!(short("{{base}}/users?page=1"), "/users?page=1  {{base}}");
+        assert_eq!(short("https://example.com/"), "example.com");
+        assert_eq!(short("example.com"), "example.com");
+    }
 
     #[test]
     fn names_sort_with_numbers_in_order() {
