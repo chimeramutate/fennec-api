@@ -13,6 +13,11 @@ pub struct Collection {
     pub auth: Auth,
     #[serde(default)]
     pub requests: Vec<Request>,
+    /// Postman's pre-request and post-response (test) scripts, in JavaScript.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pre_script: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub post_script: String,
 }
 
 /// A key, a value, and whether it is sent.
@@ -164,6 +169,11 @@ pub struct Request {
     pub query: String,
     #[serde(default)]
     pub variables: String,
+    /// Postman's pre-request and post-response (test) scripts, in JavaScript.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pre_script: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub post_script: String,
 }
 
 impl Request {
@@ -182,6 +192,8 @@ impl Request {
             form: Vec::new(),
             query: String::new(),
             variables: String::new(),
+            pre_script: String::new(),
+            post_script: String::new(),
         }
     }
 

@@ -7,7 +7,13 @@ Send HTTP and GraphQL requests from Portix and read the answers, laid out as in 
 - **Variables**: `{{key}}` in a URL, header, body, query or variables takes its value from the collection's variables, set on the collection's page, which a click on the collection opens.
 - **Auth**: none, Bearer token, Basic auth or API key, per request or inherited from the collection.
 - **Answers**: status, time and size; the body (JSON indented, with find and copy) and the headers.
-- **Postman**: import a collection exported from Postman (format v2.1 or v2.0), and export one back. Folders, variables, auth, raw, form-urlencoded and GraphQL bodies come in and go out. Scripts and file uploads are left out, and the import says so.
+- **Postman**: import a collection exported from Postman (format v2.1 or v2.0), and export one back. Folders, variables, auth, scripts, raw, form-urlencoded and GraphQL bodies come in and go out. Folder scripts and file uploads are left out, and the import says so.
+- **Scripts**: Postman pre-request and post-response scripts run on every Send, the collection's first, then the request's. Tests and `console.log` lines show under the response's Tests tab. A pre-request script that fails stops the send. The `pm` API covers:
+  - variables: `pm.environment`, `pm.collectionVariables`, `pm.globals` and `pm.variables` (`get`, `set`, `unset`, `has`, `toObject`, `replaceIn`). All of them are the collection's variables, which Portix keeps as one scope, and changes are saved.
+  - `pm.request`: `method`, `url`, `headers.add/upsert/remove/get/has`, `body.raw`. Changes apply to what is sent.
+  - `pm.response`: `code`, `status`, `responseTime`, `headers.get`, `json()`, `text()`, `to.have.status/header/jsonBody`, `to.be.ok`.
+  - `pm.test` and `pm.expect` with the chai words Postman's docs use (`equal`, `eql`, `a`, `include`, `property`, `ok`, `empty`, `above`, `lengthOf`, `oneOf`, `match` and so on), and the older `tests["name"] = …`, `responseBody`, `responseCode` and `postman.setEnvironmentVariable`.
+  - Left out: `pm.sendRequest` (it says so when called), the collection runner, `pm.visualizer`, `pm.cookies` and `require`. A script cannot reach the network or disk, and a loop that never ends is stopped.
 
 Collections stay on this computer, readable by you only.
 
