@@ -1,7 +1,7 @@
 //! Postman collections (format v2.0 and v2.1) in and out.
 //!
 //! What this extension has no place for is left out on import and said so:
-//! scripts, file uploads and auth other than Bearer, Basic and API key.
+//! folder scripts, file uploads and auth other than Bearer, Basic and API key.
 
 use serde_json::{Value, json};
 
@@ -25,9 +25,7 @@ pub fn import(text: &str) -> Result<(Collection, Vec<String>), String> {
         Auth::Inherit => Auth::None,
         a => a,
     };
-    if has_events(v) {
-        left_out.push("scripts".into());
-    }
+    (c.pre_script, c.post_script) = (script(v, "prerequest"), script(v, "test"));
     items(list(v, "item"), &[], None, &mut c.requests, &mut left_out);
     left_out.dedup();
     Ok((c, left_out))
@@ -36,10 +34,10 @@ pub fn import(text: &str) -> Result<(Collection, Vec<String>), String> {
 fn items(found: &[Value], folder: &[String], folder_auth: Option<&Auth>, out: &mut Vec<Request>, left_out: &mut Vec<String>) {
     for item in found {
         let name = str_of(item, "name").unwrap_or("Untitled").to_owned();
-        if has_events(item) {
-            left_out.push("scripts".into());
-        }
         let Some(r) = item.get("request") else {
+            if !script(item, "prerequest").is_empty() || !script(item, "test").is_empty() {
+                left_out.push("folder scripts".into());
+            }
             // A folder: its own auth, if it has one, for what is in it.
             let own = item.get("auth").map(|a| auth(Some(a), left_out)).filter(|a| *a != Auth::Inherit);
             let inner: Vec<String> = folder.iter().cloned().chain([name]).collect();
@@ -47,6 +45,7 @@ fn items(found: &[Value], folder: &[String], folder_auth: Option<&Auth>, out: &m
             continue;
         };
         let mut req = request(name, folder, r, left_out);
+        (req.pre_script, req.post_script) = (script(item, "prerequest"), script(item, "test"));
         if let (Auth::Inherit, Some(a)) = (&req.auth, folder_auth) {
             req.auth = a.clone();
         }
@@ -176,11 +175,18 @@ pub fn export(c: &Collection) -> String {
             }
             BodyMode::Form => request["body"] = json!({ "mode": "urlencoded", "urlencoded": r.form.iter().map(kv_json).collect::<Vec<_>>() }),
         }
-        level.push(json!({ "name": r.name, "request": request }));
+        let mut item = json!({ "name": r.name, "request": request });
+        if let Some(e) = events(&r.pre_script, &r.post_script) {
+            item["event"] = e;
+        }
+        level.push(item);
     }
     let mut file = json!({ "info": { "name": c.name, "schema": SCHEMA }, "item": root, "variable": c.variables.iter().map(kv_json).collect::<Vec<_>>() });
     if let Some(a) = auth_json(&c.auth) {
         file["auth"] = a;
+    }
+    if let Some(e) = events(&c.pre_script, &c.post_script) {
+        file["event"] = e;
     }
     serde_json::to_string_pretty(&file).unwrap_or_default()
 }
@@ -206,8 +212,19 @@ pub fn file_name(c: &Collection) -> String {
     format!("{}.postman_collection.json", if base.trim().is_empty() { "collection" } else { base.trim() })
 }
 
-fn has_events(v: &Value) -> bool {
-    v.get("event").and_then(Value::as_array).is_some_and(|e| !e.is_empty())
+/// The script `v` runs on `listen` (prerequest or test), its lines joined.
+fn script(v: &Value, listen: &str) -> String {
+    let Some(e) = list(v, "event").iter().find(|e| str_of(e, "listen") == Some(listen)) else { return String::new() };
+    match &e["script"]["exec"] {
+        Value::Array(lines) => lines.iter().map(text_of).collect::<Vec<_>>().join("\n"),
+        exec => text_of(exec),
+    }
+}
+
+/// Postman's events for these scripts, or None when both are empty.
+fn events(pre: &str, post: &str) -> Option<Value> {
+    let e: Vec<Value> = [("prerequest", pre), ("test", post)].iter().filter(|(_, s)| !s.is_empty()).map(|(listen, s)| json!({ "listen": listen, "script": { "type": "text/javascript", "exec": s.split('\n').collect::<Vec<_>>() } })).collect();
+    (!e.is_empty()).then_some(Value::Array(e))
 }
 
 fn kv(v: &Value, key: &str) -> Option<Kv> {
@@ -282,7 +299,7 @@ mod tests {
         assert_eq!((login.url.as_str(), &login.auth), ("https://api.shop.test/login", &Auth::None));
         assert_eq!((&login.body_mode, &login.form), (&BodyMode::Form, &vec![Kv::new("user", "a b")]));
 
-        assert!(left_out.contains(&"scripts".to_owned()));
+        assert!(!left_out.contains(&"scripts".to_owned()), "an event with no script is nothing to leave out");
         assert!(left_out.contains(&"oauth2 auth".to_owned()));
         assert!(left_out.contains(&"form-data bodies".to_owned()));
     }
@@ -306,6 +323,26 @@ mod tests {
         assert_eq!((r.kind, r.query.as_str(), r.variables.as_str()), (Kind::Graphql, "{ me { id } }", "{\"a\":1}"));
         let (again, _) = import(&export(&c)).unwrap();
         assert_eq!(again.requests[0], *r);
+    }
+
+    #[test]
+    fn scripts_import_and_export_back() {
+        let text = r#"{"info":{"name":"S","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+          "event":[{"listen":"prerequest","script":{"type":"text/javascript","exec":["pm.environment.set('a', 1);"]}}],
+          "item":[{"name":"r","event":[{"listen":"test","script":{"exec":["pm.test('ok', () => {});","// end"]}}],"request":{"method":"GET","url":"http://x"}}]}"#;
+        let (c, left_out) = import(text).unwrap();
+        assert_eq!(c.pre_script, "pm.environment.set('a', 1);");
+        assert_eq!(c.requests[0].post_script, "pm.test('ok', () => {});\n// end");
+        assert!(left_out.is_empty());
+        let (back, _) = import(&export(&c)).unwrap();
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn folder_scripts_are_left_out_and_said() {
+        let text = r#"{"info":{"name":"S","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+          "item":[{"name":"F","event":[{"listen":"test","script":{"exec":["x"]}}],"item":[]}]}"#;
+        assert_eq!(import(text).unwrap().1, vec!["folder scripts".to_owned()]);
     }
 
     #[test]

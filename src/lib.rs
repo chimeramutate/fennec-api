@@ -5,31 +5,37 @@
 
 pub mod model;
 pub mod postman;
+pub mod script;
 
 #[cfg(target_arch = "wasm32")]
 mod glue {
     use std::cell::RefCell;
 
-    use portix_extension::guest::portix::extension::{files, http, storage};
+    use portix_extension::guest::portix::extension::{files, host, http, storage};
     use portix_extension::guest::{Guest, export_extension};
     use portix_extension::ui::{Direction, Field, Hover, Key, Node, Pair, Pick, Place, Row, Status, Style, Tab, TextSize, TextStyle, Token, TreeItem};
 
     use crate::model::{self, Auth, BodyMode, Collection, Kind, Kv, Request};
-    use crate::postman;
+    use crate::{postman, script};
 
     /// The private file of each collection, in the order shown.
     const KEY: &str = "collections";
+    /// Where the response goes, as last moved: "below" the request, or beside it.
+    const PLACE: &str = "response-place";
     /// The most of an answer's body shown; the rest is cut.
     const SHOWN: usize = 1 << 20;
     /// The body kinds as their radios say them, in Postman's words.
     /// The body radios, as Postman shows them; raw has a language beside it.
     const BODY_CHOICES: [&str; 3] = ["none", "x-www-form-urlencoded", "raw"];
 
+    #[derive(Default)]
     struct Answer {
         status: u16,
         millis: u32,
         headers: Vec<(String, String)>,
         body: String,
+        /// What the post-response scripts recorded.
+        tests: Vec<script::Test>,
     }
 
     /// What an open tab shows.
@@ -52,12 +58,14 @@ mod glue {
 
     struct State {
         loaded: bool,
+        /// The response under the request rather than beside it.
+        below: bool,
         /// (file name, collection), in the order shown.
         collections: Vec<(String, Collection)>,
         /// The open tabs, each with the last answer of its request.
         tabs: Vec<(Open, Option<Result<Answer, String>>)>,
         active: Option<usize>,
-        /// The request's tab: params, body, headers, auth, query or variables.
+        /// The request's tab: params, body, headers, auth, scripts, query or variables.
         tab: &'static str,
         /// The answer's tab: body or headers.
         answer_tab: &'static str,
@@ -75,10 +83,12 @@ mod glue {
         saving: Option<Saving>,
         /// The raw body's languages are showing.
         picking_lang: bool,
-        /// The collection page's tab: overview, auth or variables.
+        /// The collection page's tab: overview, auth, variables or scripts.
         collection_tab: &'static str,
         /// A copied request, collection or folder.
         clip: Option<Clip>,
+        /// The Scripts tab's script: pre or post.
+        script_phase: &'static str,
     }
 
     /// A small square button holding one icon, with a tooltip.
@@ -185,6 +195,7 @@ mod glue {
     thread_local! {
         static STATE: RefCell<State> = RefCell::new(State {
             loaded: false,
+            below: false,
             collections: Vec::new(),
             tabs: Vec::new(),
             active: None,
@@ -199,6 +210,7 @@ mod glue {
             saving: None,
             picking_lang: false,
             collection_tab: "overview",
+            script_phase: "pre",
             clip: None,
         });
     }
@@ -234,11 +246,76 @@ mod glue {
     }
 
     /// The request tabs for a kind of request.
-    fn request_tabs(kind: Kind) -> [&'static str; 4] {
+    fn request_tabs(kind: Kind) -> [&'static str; 5] {
         match kind {
-            Kind::Http => ["params", "body", "headers", "auth"],
-            Kind::Graphql => ["query", "variables", "headers", "auth"],
+            Kind::Http => ["params", "body", "headers", "auth", "scripts"],
+            Kind::Graphql => ["query", "variables", "headers", "auth", "scripts"],
         }
+    }
+
+    /// The Scripts tab: a choice of pre-request or post-response, and that script.
+    fn script_editor(main: &mut Vec<Node>, phase: &str, prefix: &str, pre: &str, post: &str) {
+        let post_picked = phase == "post";
+        let options = vec!["Pre-request".to_owned(), "Post-response".to_owned()];
+        main.push(Node::Choice { id: "script-phase".into(), options, selected: Some(if post_picked { "Post-response" } else { "Pre-request" }.into()) });
+        let (id, text) = if post_picked { ("post-script", post) } else { ("pre-script", pre) };
+        main.push(live(&format!("{prefix}{id}"), vec![Field { multiline: true, wrap: true, code: true, ..field("script", "", text) }]));
+    }
+
+    /// The answer to `r`, sent as it is with `c`'s variables. The console
+    /// gets a line for it, as Postman's does: the request as it went out and
+    /// what came back, red when it failed or the status is 400 or more.
+    fn fetch(c: &Collection, r: &Request) -> Result<Answer, String> {
+        let method = if r.kind == Kind::Graphql { "POST".to_owned() } else { r.method.clone() };
+        let (url, headers, body) = r.wire(c).inspect_err(|e| host::error(e))?;
+        let shown = |hs: &[(String, String)]| hs.iter().map(|(n, v)| format!("\n  {n}: {v}")).collect::<String>();
+        let sent = format!("Request headers{}\n\nRequest body\n{body}", shown(&headers));
+        let line = format!("{method} {url}");
+        let wire = http::Request { method, url, headers: headers.into_iter().map(|(name, value)| http::Header { name, value }).collect(), body };
+        let answer = http::send(&wire).map(|a| Answer {
+            status: a.status,
+                millis: a.millis,
+                headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(),
+                body: a.body,
+                ..Answer::default()
+            });
+        match &answer {
+            Ok(a) => {
+                let text = format!("{line} \u{b7} {} {} \u{b7} {} ms\n{sent}\n\nResponse headers{}\n\nResponse body\n{}", a.status, model::reason(a.status), a.millis, shown(&a.headers), a.body);
+                if a.status >= 400 { host::error(&text) } else { host::log(&text) }
+            }
+            Err(e) => host::error(&format!("{line} \u{b7} {e}\n{sent}")),
+        }
+        answer
+    }
+
+    /// Sends `r` between its scripts: the collection's then the request's
+    /// pre-request ones, the request, then the post-response ones. The
+    /// variables come back when the scripts changed them.
+    fn scripted_send(c: &Collection, r: &Request) -> (Result<Answer, String>, Option<Vec<Kv>>) {
+        let (c2, r2, pre) = match script::prepare(c, r) {
+            Ok(x) => x,
+            Err((e, logged)) => {
+                logged.iter().for_each(|l| host::log(l));
+                host::error(&e);
+                return (Err(e), None);
+            }
+        };
+        pre.console.iter().for_each(|l| host::log(l));
+        let mut answer = fetch(&c2, &r2);
+        let mut variables = c2.variables;
+        if let Ok(a) = &mut answer {
+            let got = script::Got { code: a.status, millis: a.millis, headers: a.headers.clone(), body: a.body.clone() };
+            let post = script::run(&[&c.post_script, &r.post_script], variables, pre.request, Some(got));
+            variables = post.variables;
+            a.tests = post.tests;
+            post.console.iter().for_each(|l| host::log(l));
+            if let Some(e) = post.error {
+                host::error(&format!("Post-response script failed: {e}"));
+            }
+        }
+        let changed = variables != c.variables;
+        (answer, changed.then_some(variables))
     }
 
     /// Puts a leaf under the folder path `folder` in `items`, making folders on the way.
@@ -297,6 +374,7 @@ mod glue {
     impl State {
         fn load(&mut self) {
             self.loaded = true;
+            self.below = storage::get(PLACE).as_deref() == Some("below");
             let names: Vec<String> = serde_json::from_str(&storage::get(KEY).unwrap_or_default()).unwrap_or_default();
             self.collections = names
                 .into_iter()
@@ -529,16 +607,17 @@ mod glue {
         fn send(&mut self) {
             let Some(open) = self.current() else { return };
             let Some((c, r)) = self.request(open) else { return };
-            let method = if r.kind == Kind::Graphql { "POST".to_owned() } else { r.method.clone() };
-            let answer = r.wire(c).and_then(|(url, headers, body)| {
-                let headers = headers.into_iter().map(|(name, value)| http::Header { name, value }).collect();
-                http::send(&http::Request { method, url, headers, body }).map(|a| Answer {
-                    status: a.status,
-                    millis: a.millis,
-                    headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(),
-                    body: a.body,
-                })
-            });
+            // Without scripts, a request goes as it always has.
+            let scripted = [&c.pre_script, &c.post_script, &r.pre_script, &r.post_script].iter().any(|s| !s.trim().is_empty());
+            let (answer, variables) = if scripted { scripted_send(c, r) } else { (fetch(c, r), None) };
+            match (variables, open) {
+                (Some(v), Open::Request(ci, _)) => {
+                    self.collections[ci].1.variables = v;
+                    self.save(ci);
+                }
+                (Some(v), Open::Draft(_)) => self.drafts.variables = v,
+                _ => {}
+            }
             if let Some(i) = self.active {
                 self.tabs[i].1 = Some(answer);
             }
@@ -760,6 +839,8 @@ mod glue {
         }
 
         fn request_page(&self, main: &mut Vec<Node>, c: &Collection, r: &Request, answer: Option<&Result<Answer, String>>) {
+            // `{{name}}` in the fields below shows in colour, its value on hover.
+            main.push(Node::Variables { values: c.variables.iter().map(|v| Pair { key: v.key.clone(), value: v.value.clone(), on: v.on }).collect(), scope: "Collection".into(), change: Some("variable".into()) });
             // The address bar: method, url, Send. The tab names the request; Rename edits it.
             let method = if r.kind == Kind::Graphql {
                 Node::text("POST", TextStyle::Mono)
@@ -787,6 +868,8 @@ mod glue {
                         "body" => "Body".into(),
                         "headers" => count("Headers", r.headers.iter().filter(|h| h.on).count()),
                         "auth" => "Auth".into(),
+                        "scripts" if !r.pre_script.trim().is_empty() || !r.post_script.trim().is_empty() => "Scripts \u{2022}".into(),
+                        "scripts" => "Scripts".into(),
                         "query" => "Query".into(),
                         _ => "Variables".into(),
                     },
@@ -841,32 +924,65 @@ mod glue {
                     match r.body_mode {
                         BodyMode::None => left.push(Node::text("This request has no body.", TextStyle::Muted)),
                         BodyMode::Form => left.push(pairs("form", &r.form, "Key")),
-                        _ => left.push(live("body", vec![Field { multiline: true, ..field("body", "", &r.body) }])),
+                        _ => left.push(live("body", vec![Field { multiline: true, wrap: true, ..field("body", "", &r.body) }])),
                     }
                 }
-                "query" => left.push(live("query", vec![Field { multiline: true, ..field("query", "", &r.query) }])),
-                "variables" => left.push(live("variables", vec![Field { multiline: true, ..field("variables", "Variables, as JSON", &r.variables) }])),
+                "scripts" => script_editor(&mut left, self.script_phase, "", &r.pre_script, &r.post_script),
+                "query" => left.push(live("query", vec![Field { multiline: true, wrap: true, ..field("query", "", &r.query) }])),
+                "variables" => left.push(live("variables", vec![Field { multiline: true, wrap: true, ..field("variables", "Variables, as JSON", &r.variables) }])),
                 _ => left.push(pairs("params", &params, "Key")),
             }
-            main.push(Node::Panes { left, right: self.answer_pane(answer) });
+            main.push(Node::Panes { left, right: self.answer_pane(answer), below: self.below, movable: Some("response-place".into()) });
         }
 
         /// The answer beside the request, as in Bruno.
         fn answer_pane(&self, answer: Option<&Result<Answer, String>>) -> Vec<Node> {
             let status = match answer {
-                Some(Ok(a)) => Node::text(
-                    format!("{} {} · {} ms · {}", a.status, model::reason(a.status), a.millis, model::size(a.body.len())),
-                    if a.status >= 400 { TextStyle::Error } else { TextStyle::Body },
-                ),
+                // The status in a pill coloured by its class, the time and size quieter beside it.
+                Some(Ok(a)) => {
+                    let tone = match a.status {
+                        200..=299 => Token::Accent,
+                        300..=399 => Token::Amber,
+                        _ => Token::Danger,
+                    };
+                    let pill = Style { padding_x: 6., padding_y: 1., radius: 4., background: Some(tone), text_color: Some(Token::Bg), text_size: Some(TextSize::Sm), bold: true, ..Style::default() };
+                    let quiet = Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() };
+                    let row = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., ..Style::default() };
+                    Node::Box {
+                        style: row,
+                        children: vec![
+                            Node::Box { style: pill, children: vec![label_node(&format!("{} {}", a.status, model::reason(a.status)))], click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None },
+                            Node::Label { text: format!("{} ms \u{b7} {}", a.millis, model::size(a.body.len())), style: quiet, marks: vec![] },
+                        ],
+                        click: None,
+                        value: String::new(),
+                        copy: None,
+                        tip: None,
+                        keys: vec![],
+                        pick: None,
+                    }
+                }
                 // A message on its own line, where it can wrap.
                 Some(Err(e)) => return vec![Node::text("Response", TextStyle::Title), Node::text(e.clone(), TextStyle::Error)],
                 None => Node::text("Press Send to see the response here.", TextStyle::Muted),
             };
             let mut right = vec![Node::row(vec![Node::text("Response", TextStyle::Title), status])];
             let Some(Ok(a)) = answer else { return right };
-            let tabs = vec![Tab { id: "body".into(), label: "Body".into() }, Tab { id: "headers".into(), label: format!("Headers ({})", a.headers.len()) }];
-            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(self.answer_tab.into()), closable: false, add: None });
-            if self.answer_tab == "headers" {
+            let mut tabs = vec![Tab { id: "body".into(), label: "Body".into() }, Tab { id: "headers".into(), label: format!("Headers ({})", a.headers.len()) }];
+            let scripted = !a.tests.is_empty();
+            if scripted {
+                let passed = a.tests.iter().filter(|t| t.passed).count();
+                tabs.push(Tab { id: "tests".into(), label: format!("Tests ({passed}/{})", a.tests.len()) });
+            }
+            let at = if self.answer_tab == "tests" && !scripted { "body" } else { self.answer_tab };
+            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None });
+            if at == "tests" {
+                for t in &a.tests {
+                    right.push(if t.passed { Node::text(format!("\u{2713} {}", t.name), TextStyle::Body) } else { Node::text(format!("\u{2717} {}: {}", t.name, t.message), TextStyle::Error) });
+                }
+                return right;
+            }
+            if at == "headers" {
                 let rows = a.headers.iter().enumerate().map(|(i, (n, v))| Row { id: i.to_string(), cells: vec![n.clone(), v.clone()], status: None }).collect();
                 right.push(Node::Table { id: "answer-headers".into(), columns: vec!["Header".into(), "Value".into()], rows, selected: None, search: None, checked: None, copy: true });
                 return right;
@@ -886,7 +1002,7 @@ mod glue {
 
         fn settings_page(&self, main: &mut Vec<Node>, c: &Collection) {
             let tab = |id: &str, label: &str| Tab { id: id.into(), label: label.into() };
-            let tabs = vec![tab("overview", "Overview"), tab("auth", "Authorization"), tab("variables", "Variables")];
+            let tabs = vec![tab("overview", "Overview"), tab("auth", "Authorization"), tab("variables", "Variables"), tab("scripts", "Scripts")];
             main.push(Node::Tabs { id: "collection-tab".into(), tabs, selected: Some(self.collection_tab.into()), closable: false, add: None });
             match self.collection_tab {
                 "auth" => {
@@ -896,6 +1012,10 @@ mod glue {
                     auth_fields(main, "collection-auth-edit", &c.auth);
                 }
                 "variables" => main.push(pairs("collection-variables", &c.variables, "Variable")),
+                "scripts" => {
+                    main.push(Node::text("Runs on every request in this collection, before the request's own script.", TextStyle::Muted));
+                    script_editor(main, self.script_phase, "collection-", &c.pre_script, &c.post_script);
+                }
                 _ => {
                     main.push(live("collection", vec![field("name", "Name", &c.name)]));
                     let n = c.requests.len();
@@ -925,7 +1045,7 @@ mod glue {
             self.picking_lang = id == "lang-menu" && !self.picking_lang;
             match id {
                 "new-menu" | "lang-menu" => {}
-                "collection-tab" => self.collection_tab = ["overview", "auth", "variables"].into_iter().find(|t| *t == value).unwrap_or("overview"),
+                "collection-tab" => self.collection_tab = ["overview", "auth", "variables", "scripts"].into_iter().find(|t| *t == value).unwrap_or("overview"),
                 "new-http" => self.new_request(Kind::Http),
                 "open-add" => {
                     self.drafts.requests.push(Request::new("Untitled Request"));
@@ -1042,8 +1162,13 @@ mod glue {
                 "form" => self.edit(|r| r.form = rows()),
                 "query" => self.edit(|r| r.query = text("query")),
                 "variables" => self.edit(|r| r.variables = text("variables")),
-                "tab" => self.tab = ["params", "body", "headers", "auth", "query", "variables"].into_iter().find(|t| *t == value).unwrap_or("params"),
-                "answer" => self.answer_tab = if value == "headers" { "headers" } else { "body" },
+                "tab" => self.tab = ["params", "body", "headers", "auth", "scripts", "query", "variables"].into_iter().find(|t| *t == value).unwrap_or("params"),
+                "answer" => self.answer_tab = ["headers", "tests"].into_iter().find(|t| *t == value).unwrap_or("body"),
+                "script-phase" => self.script_phase = if value == "Post-response" { "post" } else { "pre" },
+                "pre-script" => self.edit(|r| r.pre_script = text("script")),
+                "post-script" => self.edit(|r| r.post_script = text("script")),
+                "collection-pre-script" => self.edit_collection(|c| c.pre_script = text("script")),
+                "collection-post-script" => self.edit_collection(|c| c.post_script = text("script")),
                 "tree-menu" => {
                     let id = form["item"].as_str().unwrap_or_default();
                     match (self.item(id), form["action"].as_str().unwrap_or_default()) {
@@ -1110,6 +1235,19 @@ mod glue {
                     }
                 }
                 "collection-variables" => self.edit_collection(|c| c.variables = rows()),
+                "response-place" => {
+                    self.below = value == "below";
+                    let _ = storage::set(PLACE, if self.below { "below" } else { "" });
+                }
+                // A value edited in a `{{name}}` card.
+                "variable" => {
+                    let (key, value) = (text("key"), text("value"));
+                    let set = |vars: &mut Vec<Kv>| vars.iter_mut().filter(|v| v.key == key).for_each(|v| v.value = value.clone());
+                    match self.current() {
+                        Some(Open::Draft(_)) => set(&mut self.drafts.variables),
+                        _ => self.edit_collection(|c| set(&mut c.variables)),
+                    }
+                }
                 "collection-auth" => self.edit_collection(|c| c.auth = Auth::from_label(value)),
                 "collection-auth-edit" => self.edit_collection(|c| c.auth = auth_from(&c.auth)),
                 "export" => self.notice = Some((format!("Exported to {value}."), false)),
