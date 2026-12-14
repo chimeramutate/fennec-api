@@ -323,7 +323,7 @@ pm.test("missing user gives 404 with a message", () => {
 
 ## What is not there
 
-- The collection runner, `pm.visualizer` and `postman.setNextRequest` (it does nothing).
+- `pm.visualizer` and `postman.setNextRequest`: the Runner sends a collection's requests in the tree's order, and a script does not change it.
 - AES and other ciphers, lodash's `_`, and `require` of modules other than `crypto-js`, `uuid`, `atob` and `btoa`.
 - A cookie jar: `pm.cookies` reads only what the answer set, and cookies are not sent back on their own.
 - A script cannot reach the disk, and reaches the network only through `pm.sendRequest`. A loop that runs too long, or recursion that goes too deep, is stopped with an error in the Console.

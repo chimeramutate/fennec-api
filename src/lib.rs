@@ -70,6 +70,27 @@ mod glue {
         Environment(usize),
         /// A request from the tab strip's +, in no collection until it is saved.
         Draft(usize),
+        /// The collection runner's results.
+        Runner,
+    }
+
+    /// A run of a collection's or a folder's requests, one after another.
+    struct Run {
+        ci: usize,
+        folder: Vec<String>,
+        /// The requests to send, in the tree's order.
+        order: Vec<usize>,
+        ran: Vec<Ran>,
+        running: bool,
+    }
+
+    /// One request of a run, as it went.
+    struct Ran {
+        ri: usize,
+        name: String,
+        status: Result<u16, String>,
+        millis: u32,
+        tests: Vec<script::Test>,
     }
 
     /// The Save request dialog for a draft.
@@ -135,6 +156,8 @@ mod glue {
         environment: String,
         /// The environment asked about before it is deleted.
         dropping_env: Option<usize>,
+        /// The last run, going on or done.
+        run: Option<Run>,
         /// The + menu's Request shows its kinds.
         requesting: bool,
         /// The sidebar's Collections, Environments and History sections that are closed.
@@ -508,6 +531,7 @@ mod glue {
             environments: Vec::new(),
             environment: String::new(),
             dropping_env: None,
+            run: None,
             requesting: false,
             folded: [false; 3],
             history: Vec::new(),
@@ -1032,7 +1056,7 @@ mod glue {
             let (c, ri) = match open {
                 Open::Request(ci, ri) => (&self.collections.get(ci)?.1, ri),
                 Open::Draft(i) => (&self.drafts, i),
-                Open::Settings(_) | Open::Folder(..) | Open::Example(..) | Open::Environment(_) => return None,
+                Open::Settings(_) | Open::Folder(..) | Open::Example(..) | Open::Environment(_) | Open::Runner => return None,
             };
             Some((c, c.requests.get(ri)?))
         }
@@ -1100,7 +1124,7 @@ mod glue {
         fn collection_index(&self) -> Option<usize> {
             match self.current()? {
                 Open::Request(ci, _) | Open::Settings(ci) | Open::Folder(ci, _) | Open::Example(ci, ..) => Some(ci),
-                Open::Draft(_) | Open::Environment(_) => None,
+                Open::Draft(_) | Open::Environment(_) | Open::Runner => None,
             }
         }
 
@@ -1291,13 +1315,18 @@ mod glue {
 
         fn send(&mut self) {
             let Some(open) = self.current() else { return };
-            if let Err(e) = self.token(open, false) {
-                if let Some(i) = self.active {
-                    self.tabs[i].1 = Some(Err(e));
-                }
-                return;
+            let Some(answer) = self.send_one(open) else { return };
+            if let Some(i) = self.active {
+                self.tabs[i].1 = Some(answer);
             }
-            let Some((c, r)) = self.request(open) else { return };
+        }
+
+        /// Sends the request `open` shows, with its scripts, and keeps it in the history; none when it is not a request.
+        fn send_one(&mut self, open: Open) -> Option<Result<Answer, String>> {
+            if let Err(e) = self.token(open, false) {
+                return Some(Err(e));
+            }
+            let (c, r) = self.request(open)?;
             let r = r.clone();
             // Kept as it went: the collection's auth and variables filled in, the
             // environment's left to the one in use when it is opened again.
@@ -1337,8 +1366,96 @@ mod glue {
                     self.save_envs();
                 }
             }
-            if let Some(i) = self.active {
-                self.tabs[i].1 = Some(answer);
+            Some(answer)
+        }
+
+        /// Starts running the requests of collection `ci` under `folder`, and shows the runner.
+        fn start_run(&mut self, ci: usize, folder: Vec<String>) {
+            let Some((_, c)) = self.collections.get(ci) else { return };
+            let order = c.run_order(&folder);
+            if order.is_empty() {
+                self.notice = Some(("There are no requests to run there.".into(), false));
+                return;
+            }
+            self.run = Some(Run { ci, folder, order, ran: Vec::new(), running: true });
+            self.open(Open::Runner);
+        }
+
+        /// Sends the run's next request; the page then asks for the one after.
+        fn run_next(&mut self) {
+            let Some(run) = self.run.as_ref().filter(|r| r.running) else { return };
+            let (ci, at) = (run.ci, run.ran.len());
+            let next = run.order.get(at).copied().filter(|ri| self.collections.get(ci).is_some_and(|(_, c)| *ri < c.requests.len()));
+            let Some(ri) = next else {
+                if let Some(run) = &mut self.run {
+                    run.running = false;
+                }
+                return;
+            };
+            let name = self.collections[ci].1.requests[ri].name.clone();
+            let answer = self.send_one(Open::Request(ci, ri)).unwrap_or_else(|| Err("The request is gone.".into()));
+            let Some(run) = &mut self.run else { return };
+            let ran = match answer {
+                Ok(a) => Ran { ri, name, status: Ok(a.status), millis: a.millis, tests: a.tests },
+                Err(e) => Ran { ri, name, status: Err(e), millis: 0, tests: Vec::new() },
+            };
+            run.ran.push(ran);
+            run.running = run.ran.len() < run.order.len();
+        }
+
+        fn runner_page(&self, main: &mut Vec<Node>, run: &Run) {
+            let Some((_, c)) = self.collections.get(run.ci) else { return };
+            let place = std::iter::once(c.name.clone()).chain(run.folder.iter().cloned()).collect::<Vec<_>>().join(" / ");
+            main.push(Node::text(format!("Run {place}"), TextStyle::Title));
+            let env = self.env().map_or("no environment".to_owned(), |e| format!("the {} environment", e.name));
+            let n = run.order.len();
+            main.push(Node::text(format!("{n} request{} in the order of the list, with {env}.", if n == 1 { "" } else { "s" }), TextStyle::Muted));
+            let button = if run.running {
+                Node::Button { id: "run-stop".into(), label: "Stop".into(), primary: false }
+            } else {
+                Node::Button { id: "run-start".into(), label: if run.ran.is_empty() { "Run".into() } else { "Run again".into() }, primary: true }
+            };
+            let tests: Vec<&script::Test> = run.ran.iter().flat_map(|r| &r.tests).collect();
+            let failed = tests.iter().filter(|t| !t.passed).count();
+            let bad = |r: &Ran| r.status.as_ref().map_or(true, |s| *s >= 400) || r.tests.iter().any(|t| !t.passed);
+            let errors = run.ran.iter().filter(|r| bad(r)).count();
+            let millis: u32 = run.ran.iter().map(|r| r.millis).sum();
+            let mut summary = format!("{} of {n} sent", run.ran.len());
+            if errors > 0 {
+                summary += &format!(" \u{b7} {errors} failed");
+            }
+            if !tests.is_empty() {
+                summary += &format!(" \u{b7} {} of {} tests passed", tests.len() - failed, tests.len());
+            }
+            summary += &format!(" \u{b7} {millis} ms");
+            main.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., ..Style::default() }, vec![button, label_node(&summary)], None, ""));
+            let rows = run
+                .order
+                .iter()
+                .enumerate()
+                .map(|(i, ri)| match run.ran.get(i) {
+                    Some(r) => {
+                        let status = match &r.status {
+                            Ok(s) => format!("{s} {}", model::reason(*s)),
+                            Err(e) => e.clone(),
+                        };
+                        let passed = r.tests.iter().filter(|t| t.passed).count();
+                        let tests = if r.tests.is_empty() { String::new() } else { format!("{passed} / {}", r.tests.len()) };
+                        Row { id: i.to_string(), cells: vec![r.name.clone(), status, format!("{} ms", r.millis), tests], status: Some(if bad(r) { Status::Error } else { Status::Ok }) }
+                    }
+                    None => {
+                        let name = c.requests.get(*ri).map_or(String::new(), |r| r.name.clone());
+                        let waiting = if run.running && i == run.ran.len() { "Sending\u{2026}" } else { "" };
+                        Row { id: i.to_string(), cells: vec![name, waiting.into(), String::new(), String::new()], status: Some(Status::Neutral) }
+                    }
+                })
+                .collect();
+            main.push(Node::Table { id: "run-results".into(), columns: ["Request", "Status", "Time", "Tests"].map(String::from).to_vec(), rows, selected: None, search: None, checked: None, copy: false });
+            // What failed, by request, under the table.
+            for r in &run.ran {
+                for t in r.tests.iter().filter(|t| !t.passed) {
+                    main.push(Node::text(format!("\u{2717} {} \u{b7} {}: {}", r.name, t.name, t.message), TextStyle::Error));
+                }
             }
         }
 
@@ -1365,6 +1482,14 @@ mod glue {
             }
             let home = self.in_home(ci);
             let (dir, c) = self.collections.remove(ci);
+            match &mut self.run {
+                Some(run) if run.ci == ci => {
+                    self.run = None;
+                    self.forget(|o| o == Open::Runner, |o| o);
+                }
+                Some(run) if run.ci > ci => run.ci -= 1,
+                _ => {}
+            }
             // The user's own folder stays as it is; only Portix's own goes.
             self.disk.remove(&dir);
             if home {
@@ -1483,7 +1608,7 @@ mod glue {
                     .map(|(ci, c, shown)| {
                         let mut children = Vec::new();
                         let paste = self.clip.iter().map(|_| "Paste".to_owned());
-                        let folder_menu: Vec<String> = ["Add request", "Duplicate", "Copy"].map(String::from).into_iter().chain(paste.clone()).collect();
+                        let folder_menu: Vec<String> = ["Add request", "Run", "Duplicate", "Copy"].map(String::from).into_iter().chain(paste.clone()).collect();
                         for (ri, r) in c.requests.iter().enumerate().filter(|(_, r)| shown(r)) {
                             let (tag, tone) = tag(r);
                             // Its saved responses under it; with some, its line opens it and its caret folds them.
@@ -1498,12 +1623,12 @@ mod glue {
                                 })
                                 .collect();
                             let opens = !examples.is_empty();
-                            place(&mut children, ci, &r.folder, 0, TreeItem { id: format!("{ci}/{ri}"), label: r.name.clone(), tag: tag.into(), tone, children: examples, open: opens, opens, menu: ["Duplicate", "Copy", "Rename", "Delete"].map(String::from).to_vec(), drag: true, editing: self.renaming.as_deref() == Some(format!("{ci}/{ri}").as_str()) }, &folder_menu);
+                            place(&mut children, ci, &r.folder, 0, TreeItem { id: format!("{ci}/{ri}"), label: r.name.clone(), tag: tag.into(), tone, children: examples, open: opens, opens, menu: ["Duplicate", "Copy", "Rename", "Delete"].map(String::from).to_vec(), drag: true, editing: self.renaming.as_deref() == Some(format!("{ci}/{ri}").as_str()), ..Default::default() }, &folder_menu);
                         }
                         sort(&mut children);
                         let id = format!("c{ci}");
                         let editing = self.renaming.as_deref() == Some(id.as_str());
-                        TreeItem { id, label: c.name.clone(), children, open: true, opens: true, editing, menu: ["Add request", "Share", "Duplicate", "Copy"].map(String::from).into_iter().chain(paste).chain(["Rename", "Reload", "Delete"].map(String::from)).collect(), ..Default::default() }
+                        TreeItem { id, label: c.name.clone(), children, open: true, opens: true, editing, menu: ["Add request", "Run", "Share", "Duplicate", "Copy"].map(String::from).into_iter().chain(paste).chain(["Rename", "Reload", "Delete"].map(String::from)).collect(), ..Default::default() }
                     })
                     .collect();
                 let selected = self.current().map(|o| match o {
@@ -1511,7 +1636,7 @@ mod glue {
                     Open::Example(ci, ri, ei) => format!("{ci}/{ri}/e{ei}"),
                     Open::Settings(ci) => format!("c{ci}"),
                     Open::Folder(ci, fi) => self.collections.get(ci).and_then(|(_, c)| c.folders.get(fi)).map_or(String::new(), |f| format!("{ci}/f/{}", f.path.join("/"))),
-                    Open::Draft(_) | Open::Environment(_) => String::new(),
+                    Open::Draft(_) | Open::Environment(_) | Open::Runner => String::new(),
                 });
                 if items.is_empty() {
                     side.push(Node::text(format!("No collection, folder or request matches \"{}\".", self.find.trim()), TextStyle::Muted));
@@ -1585,6 +1710,7 @@ mod glue {
                             (Open::Example(ci, ri, ei), _) => self.example(*ci, *ri, *ei).map_or(String::new(), |(r, x)| format!("{}  {}", tag(r).0, x.name)),
                             (Open::Folder(ci, fi), _) => self.collections.get(*ci).and_then(|(_, c)| c.folders.get(*fi)).and_then(|f| f.path.last()).cloned().unwrap_or_default(),
                             (Open::Environment(i), _) => self.environments.get(*i).map_or(String::new(), |e| e.name.clone()),
+                            (Open::Runner, _) => "Runner".into(),
                             _ => String::new(),
                         },
                     })
@@ -1608,6 +1734,11 @@ mod glue {
                     main.push(Node::text("Runs on every request in this folder, after the collection's script and before the request's own.", TextStyle::Muted));
                     script_editor(&mut main, self.script_phase, "folder-", &f.pre_script, &f.post_script);
                 }
+                Some(Open::Runner) if self.run.is_some() => {
+                    if let Some(run) = &self.run {
+                        self.runner_page(&mut main, run);
+                    }
+                }
                 Some(Open::Environment(i)) if i < self.environments.len() => {
                     let e = &self.environments[i];
                     main.push(live("env", vec![field("name", "Name", &e.name)]));
@@ -1629,6 +1760,10 @@ mod glue {
                         "Pick a request in the list, or make a new one.".into()
                     },
                 }),
+            }
+            // A run goes on whichever tab is open: each request asks for the next once drawn.
+            if self.run.as_ref().is_some_and(|r| r.running) {
+                main.push(Node::Steps { steps: Vec::new(), next: Some("run-next".into()) });
             }
             if let Some((c, r)) = coded {
                 let page = main.drain(start..).collect();
@@ -2156,7 +2291,7 @@ mod glue {
         }
 
         fn event(&mut self, id: &str, value: &str) {
-            if !matches!(id, "drop" | "drop-request") {
+            if !matches!(id, "drop" | "drop-request" | "run-next") {
                 self.notice = None;
             }
             let form: serde_json::Value = serde_json::from_str(value).unwrap_or_default();
@@ -2285,6 +2420,26 @@ mod glue {
                 }
                 "import" => self.import(value),
                 "collection-open" => self.open_folder(value),
+                "run-next" => self.run_next(),
+                "run-stop" => {
+                    if let Some(run) = &mut self.run {
+                        run.running = false;
+                    }
+                }
+                "run-start" => {
+                    if let Some(run) = &self.run {
+                        self.start_run(run.ci, run.folder.clone());
+                    }
+                }
+                // A row of the run opens its request, while it is still that request.
+                "run-results" => {
+                    let at = self.run.as_ref().and_then(|run| Some((run.ci, run.ran.get(value.parse::<usize>().ok()?)?)));
+                    if let Some((ci, r)) = at
+                        && self.collections.get(ci).and_then(|(_, c)| c.requests.get(r.ri)).is_some_and(|q| q.name == r.name)
+                    {
+                        self.open(Open::Request(ci, r.ri));
+                    }
+                }
                 "collection-move" => {
                     if let Some(Open::Settings(ci)) = self.current() {
                         self.move_to(ci, value);
@@ -2439,6 +2594,8 @@ mod glue {
                         (Some(Item::Collection(ci)), "Delete") => self.dropping = Some(ci),
                         (Some(Item::Collection(ci)), "Share") => self.sharing = Some(ci),
                         (Some(Item::Collection(ci)), "Reload") => self.reload(ci),
+                        (Some(Item::Collection(ci)), "Run") => self.start_run(ci, Vec::new()),
+                        (Some(Item::Folder(ci, path)), "Run") => self.start_run(ci, path),
                         (Some(Item::Collection(ci)), "Add request") => self.new_request_in(Kind::Http, ci, Vec::new()),
                         (Some(Item::Folder(ci, folder)), "Add request") => self.new_request_in(Kind::Http, ci, folder),
                         (Some(Item::Collection(ci)), "Duplicate") => {
