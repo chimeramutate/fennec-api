@@ -1,11 +1,11 @@
 id = "api-client"
 name = "Portix API Client"
-version = "0.1.0"
+version = "0.1.1"
 schema_version = 1
-# HTTP requests, reading its own files, save dialogs and text with several lines need Portix 0.1.12.
-min_portix = "0.1.12"
+# Icons and the folder dialog in the tree's ⋯ menus need Portix 0.1.13.
+min_portix = "0.1.13"
 authors = ["Portix"]
-description = "Send HTTP requests and read the answers: status, time, headers and body. Keep requests in collections with {{variables}}, and import and export Postman collections (format v2.1)."
+description = "Send HTTP requests and read the answers: status, time, headers and body. Keep requests in collections with {{variables}}, run a collection's requests in turn with the Runner, and import and export Postman collections (format v2.1)."
 repository = "https://github.com/chimeramutate/portix-api-client"
 
 [views.requests]
