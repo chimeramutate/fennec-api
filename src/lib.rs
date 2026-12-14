@@ -855,6 +855,33 @@ mod glue {
     }
 
     /// Folders before requests at every level, each by name, with numbers in order ("Request 2" before "Request 10").
+    /// An icon before each action of the tree's ⋯ menus.
+    fn iconed(items: &mut [TreeItem]) {
+        for i in items {
+            i.menu_icons = i
+                .menu
+                .iter()
+                .map(|a| {
+                    match a.as_str() {
+                        "Add request" => "add",
+                        "Run" => "play_arrow",
+                        "Share" => "share",
+                        "Duplicate" => "library_add",
+                        "Copy" => "copy",
+                        "Paste" => "content_paste",
+                        "Rename" => "edit",
+                        "Move to folder…" => "drive_file_move",
+                        "Reload" => "refresh",
+                        "Delete" | "Clear history" => "delete",
+                        _ => "",
+                    }
+                    .to_owned()
+                })
+                .collect();
+            iconed(&mut i.children);
+        }
+    }
+
     fn sort(items: &mut [TreeItem]) {
         items.sort_by_cached_key(|i| (!i.id.contains("/f/"), model::natural(&i.label)));
         for i in items {
@@ -1628,7 +1655,7 @@ mod glue {
                         sort(&mut children);
                         let id = format!("c{ci}");
                         let editing = self.renaming.as_deref() == Some(id.as_str());
-                        TreeItem { id, label: c.name.clone(), children, open: true, opens: true, editing, menu: ["Add request", "Run", "Share", "Duplicate", "Copy"].map(String::from).into_iter().chain(paste).chain(["Rename", "Reload", "Delete"].map(String::from)).collect(), ..Default::default() }
+                        TreeItem { id, label: c.name.clone(), children, open: true, opens: true, editing, menu: ["Add request", "Run", "Share", "Duplicate", "Copy"].map(String::from).into_iter().chain(paste).chain(["Rename", "Move to folder…", "Reload", "Delete"].map(String::from)).collect(), menu_folder: vec!["Move to folder…".into()], ..Default::default() }
                     })
                     .collect();
                 let selected = self.current().map(|o| match o {
@@ -1641,6 +1668,8 @@ mod glue {
                 if items.is_empty() {
                     side.push(Node::text(format!("No collection, folder or request matches \"{}\".", self.find.trim()), TextStyle::Muted));
                 }
+                let mut items = items;
+                iconed(&mut items);
                 side.push(Node::Tree { id: "tree".into(), items, selected });
             }
             side.push(rule());
@@ -1684,6 +1713,7 @@ mod glue {
                 } else if groups.is_empty() {
                     side.push(Node::text("Nothing sent matches.", TextStyle::Muted));
                 } else {
+                    iconed(&mut groups);
                     side.push(Node::Tree { id: "history".into(), items: groups, selected: None });
                 }
             }
@@ -2276,16 +2306,6 @@ mod glue {
                         None => String::new(),
                     };
                     main.push(Node::text(place, TextStyle::Muted));
-                    if c.stored().has_credentials() {
-                        // A quiet note by the button it is about, not an alarm.
-                        let note = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., padding_x: 10., padding_y: 8., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceCard), text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() };
-                        main.push(bx(note, vec![Node::Icon { name: "lock".into(), color: Some(Token::Amber), size: Some(14.) }, label_node("The export carries this collection's tokens, passwords and variable values as they are. Share the file with care.")], None, ""));
-                    }
-                    main.push(Node::row(vec![
-                        Node::Save { id: "export".into(), label: "Export to Postman…".into(), name: postman::file_name(c), content: postman::export(&c.stored()) },
-                        Node::File { id: "collection-move".into(), label: "Move to folder…".into(), read: false, directory: true },
-                        Node::Button { id: "drop-ask".into(), label: "Delete collection".into(), primary: false },
-                    ]));
                 }
             }
         }
@@ -2440,11 +2460,6 @@ mod glue {
                         self.open(Open::Request(ci, r.ri));
                     }
                 }
-                "collection-move" => {
-                    if let Some(Open::Settings(ci)) = self.current() {
-                        self.move_to(ci, value);
-                    }
-                }
                 "tree" => match self.item(value) {
                     Some(Item::Collection(ci)) => self.open(Open::Settings(ci)),
                     Some(Item::Request(ci, ri)) => self.open(Open::Request(ci, ri)),
@@ -2578,6 +2593,7 @@ mod glue {
                     let id = form["item"].as_str().unwrap_or_default();
                     match (self.item(id), form["action"].as_str().unwrap_or_default()) {
                         (Some(_), "Rename") => self.renaming = Some(id.to_owned()),
+                        (Some(Item::Collection(ci)), "Move to folder…") => self.move_to(ci, form["path"].as_str().unwrap_or_default()),
                         (Some(Item::Example(ci, ri, ei)), "Delete") => {
                             let name = self.collections[ci].1.requests[ri].examples.remove(ei).name;
                             self.forget(
