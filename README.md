@@ -1,4 +1,4 @@
-# API Client for Portix
+# Portix API Client
 
 Send HTTP and GraphQL requests from Portix and read the answers, laid out as in Bruno and Postman.
 
