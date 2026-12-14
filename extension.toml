@@ -1,11 +1,11 @@
 id = "api-client"
 name = "Portix API Client"
-version = "0.1.1"
+version = "0.1.2"
 schema_version = 1
-# Icons and the folder dialog in the tree's ⋯ menus need Portix 0.1.13.
-min_portix = "0.1.13"
+# Answers as bytes, previews, and WebSockets and event streams need Portix 0.1.14.
+min_portix = "0.1.14"
 authors = ["Portix"]
-description = "Send HTTP requests and read the answers: status, time, headers and body. Keep requests in collections with {{variables}}, run a collection's requests in turn with the Runner, and import and export Postman collections (format v2.1)."
+description = "Send HTTP and GraphQL requests and read the answers: status, time, headers and body, with images and pages previewed. Open WebSockets and server-sent event streams. Keep requests in collections with {{variables}}, run a collection's requests in turn with the Runner, and import from Postman, Insomnia, Bruno and OpenAPI."
 repository = "https://github.com/chimeramutate/fennec-api"
 
 [views.requests]
