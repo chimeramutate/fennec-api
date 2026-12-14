@@ -1,9 +1,9 @@
 id = "api-client"
 name = "Portix API Client"
-version = "0.1.2"
+version = "0.1.3"
 schema_version = 1
-# Answers as bytes, previews, and WebSockets and event streams need Portix 0.1.14.
-min_portix = "0.1.14"
+# Tab menus, folding folders, status badges and the code panel button need Portix 0.1.15.
+min_portix = "0.1.15"
 authors = ["Portix"]
 description = "Send HTTP and GraphQL requests and read the answers: status, time, headers and body, with images and pages previewed. Open WebSockets and server-sent event streams. Keep requests in collections with {{variables}}, run a collection's requests in turn with the Runner, and import from Postman, Insomnia, Bruno and OpenAPI."
 repository = "https://github.com/chimeramutate/portix-api-client"
