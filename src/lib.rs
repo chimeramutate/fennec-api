@@ -8,6 +8,7 @@ pub mod cookies;
 pub mod curl;
 pub mod disk;
 pub mod export;
+pub mod import;
 pub mod model;
 pub mod postman;
 pub mod script;
@@ -22,7 +23,7 @@ mod glue {
     use portix_extension::ui::{Direction, Field, Hover, Key, Node, Pair, Pick, Place, Row, Status, Style, Tab, TextSize, TextStyle, Token, TreeItem};
 
     use crate::model::{self, Auth, BodyMode, Collection, Environment, Folder, Kind, Kv, OAuth2, Request};
-    use crate::{auth, cookies, curl, disk, export, postman, script, snippet};
+    use crate::{auth, cookies, curl, disk, export, import, postman, script, snippet};
 
     /// The folder of each collection, in the order shown; a `cN.json` from before folders is moved into one.
     const KEY: &str = "collections";
@@ -42,6 +43,10 @@ mod glue {
     const JAR: &str = "cookies.json";
     /// The most of an answer's body shown; the rest is cut.
     const SHOWN: usize = 1 << 20;
+    /// The most of a body put in the page to save or preview, in base64 a third more:
+    /// the page Portix draws holds at most 4 MB.
+    // ponytail: a host-kept copy of the body would lift this.
+    const PASSED: usize = 1 << 20;
     /// The body kinds as their radios say them, in Postman's words.
     /// The body radios, as Postman shows them; raw has a language beside it.
     const BODY_CHOICES: [&str; 5] = ["none", "form-data", "x-www-form-urlencoded", "raw", "binary"];
@@ -54,6 +59,8 @@ mod glue {
         millis: u32,
         headers: Vec<(String, String)>,
         body: String,
+        /// The bytes as they came, when they are not text (an image, a PDF).
+        raw: Vec<u8>,
         /// What the post-response scripts recorded.
         tests: Vec<script::Test>,
     }
@@ -397,7 +404,7 @@ mod glue {
         }
         body.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::End), gap: 8., ..Style::default() }, vec![
             dialog_button("share-cancel", "Cancel", false, true),
-            Node::Save { id: "export".into(), label: "Export…".into(), name, content },
+            Node::Save { id: "export".into(), label: "Export…".into(), name, content, base64: false },
         ], None, ""));
         overlay(dialog_card(&format!("Share {}", c.name), "share-cancel", body), "share-cancel")
     }
@@ -499,7 +506,7 @@ mod glue {
             filter.push(icon_button("find-clear", "close", "Clear (Esc)", None));
         }
         let filter = keyed(bx(Style { grow: true, padding_x: 8., gap: 2., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceDark), ..row.clone() }, filter, None, ""), "escape", "find-clear");
-        bx(Style { gap: 4., padding_y: 4., ..row }, vec![filter, bx(Style::default(), add, None, ""), icon_button("import", "download", "Import a Postman collection or environment", Some(Pick::Text))], None, "")
+        bx(Style { gap: 4., padding_y: 4., ..row }, vec![filter, bx(Style::default(), add, None, ""), icon_button("import", "download", "Import a collection (Postman, Insomnia, Bruno, OpenAPI) or a Postman environment", Some(Pick::Text))], None, "")
     }
 
     thread_local! {
@@ -709,7 +716,7 @@ mod glue {
             model::Payload::Parts(parts) => http::Payload::Parts(parts.into_iter().map(|(name, value, file)| http::Part { name, value, file }).collect()),
             model::Payload::File(path) => http::Payload::File(path),
         });
-        let mut got = http::send_with(&wire, &settings, payload.as_ref());
+        let mut got = http::send_bytes(&wire, &settings, payload.as_ref());
         // Digest answers the server's challenge, so it takes a 401 first.
         if let (Auth::Digest { username, password }, Ok(a)) = (&auth, &got) {
             let challenge = a.headers.iter().find(|h| a.status == 401 && h.name.eq_ignore_ascii_case("www-authenticate")).map(|h| h.value.clone());
@@ -718,20 +725,21 @@ mod glue {
             let _ = getrandom::getrandom(&mut nonce);
             if let Some(header) = challenge.and_then(|ch| auth::digest(&ch, &wire.method, path, username, password, &auth::hex(&nonce))) {
                 wire.headers.push(http::Header { name: "Authorization".into(), value: header });
-                got = http::send_with(&wire, &settings, payload.as_ref());
+                got = http::send_bytes(&wire, &settings, payload.as_ref());
             }
         }
-        let answer = got.map(|a| Answer {
-            url,
-            status: a.status,
-                millis: a.millis,
-                headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(),
-                body: a.body,
-                ..Answer::default()
-            });
+        let answer = got.map(|a| {
+            // Text as text; other bytes kept as they are, with a readable stand-in for scripts.
+            let (body, raw) = match String::from_utf8(a.body) {
+                Ok(text) => (text, Vec::new()),
+                Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), e.into_bytes()),
+            };
+            Answer { url, status: a.status, millis: a.millis, headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(), body, raw, ..Answer::default() }
+        });
         match &answer {
             Ok(a) => {
-                let text = format!("{line} \u{b7} {} {} \u{b7} {} ms\n{sent}\n\nResponse headers{}\n\nResponse body\n{}", a.status, model::reason(a.status), a.millis, shown(&a.headers), a.body);
+                let body = if a.raw.is_empty() { a.body.clone() } else { format!("{}, not text", model::size(a.raw.len())) };
+                let text = format!("{line} \u{b7} {} {} \u{b7} {} ms\n{sent}\n\nResponse headers{}\n\nResponse body\n{body}", a.status, model::reason(a.status), a.millis, shown(&a.headers));
                 if a.status >= 400 { host::error(&text) } else { host::log(&text) }
             }
             // The user's own Cancel is not a fault.
@@ -747,6 +755,46 @@ mod glue {
         if let Auth::Aws { access_key, secret_key, region, service, session_token } = auth {
             let key = auth::AwsKey { access: access_key, secret: secret_key, region, service, token: session_token };
             auth::aws_sign(method, url, headers, body, &key, &auth::amz_date(now()));
+        }
+    }
+
+    /// The answer's Content-Type, without its parameters, in lower case.
+    fn content_type(a: &Answer) -> String {
+        a.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()).unwrap_or_default()
+    }
+
+    /// A file name for the body: the address's last part when it has an extension, else one from its type.
+    fn response_file(a: &Answer) -> String {
+        let last = a.url.split(['?', '#']).next().unwrap_or_default().rsplit('/').next().unwrap_or_default();
+        if last.contains('.') && !last.starts_with('.') && last.len() < 100 {
+            return last.to_owned();
+        }
+        let ext = match content_type(a).as_str() {
+            t if t.contains("json") => "json",
+            t if t.contains("html") => "html",
+            t if t.contains("xml") => "xml",
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            "image/svg+xml" => "svg",
+            "application/pdf" => "pdf",
+            t if t.starts_with("text/") => "txt",
+            _ if a.raw.is_empty() => "txt",
+            _ => "bin",
+        };
+        format!("response.{ext}")
+    }
+
+    /// A page with a `<base>` to its own address, so its relative links and styles load from there.
+    fn with_base(html: &str, url: &str) -> String {
+        if html.to_ascii_lowercase().contains("<base") {
+            return html.to_owned();
+        }
+        let tag = format!("<base href=\"{}\">", url.replace('"', "%22"));
+        match html.to_ascii_lowercase().find("<head") .and_then(|at| html[at..].find('>').map(|end| at + end + 1)) {
+            Some(at) => format!("{}{tag}{}", &html[..at], &html[at..]),
+            None => format!("{tag}{html}"),
         }
     }
 
@@ -1279,7 +1327,7 @@ mod glue {
                 self.open(Open::Environment(self.environments.len() - 1));
                 return;
             }
-            match postman::import(text) {
+            match import::any(text) {
                 Ok((c, left_out)) => {
                     let (name, count, scripts) = (c.name.clone(), c.requests.len(), c.script_count());
                     let choose = choose_again(&c.requests);
@@ -1785,7 +1833,7 @@ mod glue {
                 _ => main.push(Node::Empty {
                     title: if self.collections.is_empty() { "Send your first request".into() } else { "No request open".into() },
                     text: if self.collections.is_empty() {
-                        "Make a new HTTP or GraphQL request, or import a collection exported from Postman (format v2.1 or v2.0).".into()
+                        "Make a new HTTP or GraphQL request, or import a collection from Postman, Insomnia, Bruno or an OpenAPI description.".into()
                     } else {
                         "Pick a request in the list, or make a new one.".into()
                     },
@@ -2091,7 +2139,7 @@ mod glue {
                         children: vec![
                             Node::Box { style: pill, children: vec![label_node(&format!("{} {}", a.status, model::reason(a.status)))], click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None },
                             // A saved example keeps no time.
-                            Node::Label { text: if savable { format!("{} ms \u{b7} {}", a.millis, model::size(a.body.len())) } else { model::size(a.body.len()) }, style: quiet, marks: vec![] },
+                            Node::Label { text: if savable { format!("{} ms \u{b7} {}", a.millis, model::size(a.raw.len().max(a.body.len() * usize::from(a.raw.is_empty())))) } else { model::size(a.body.len()) }, style: quiet, marks: vec![] },
                         ],
                         click: None,
                         value: String::new(),
@@ -2110,10 +2158,28 @@ mod glue {
                 let link = Style { padding_x: 6., padding_y: 2., radius: 4., text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() };
                 bx(link, vec![label_node("Save as example")], Some("save-example"), "")
             });
+            // The body to a file of the user's: text as it is, other bytes as they came.
+            let keep = match answer {
+                Some(Ok(a)) if !a.body.is_empty() || !a.raw.is_empty() => Some(if a.raw.is_empty() && a.body.len() <= PASSED {
+                    Node::Save { id: "save-response".into(), label: "Save response\u{2026}".into(), name: response_file(a), content: a.body.clone(), base64: false }
+                } else if !a.raw.is_empty() && a.raw.len() <= PASSED {
+                    Node::Save { id: "save-response".into(), label: "Save response\u{2026}".into(), name: response_file(a), content: model::base64(&a.raw), base64: true }
+                } else {
+                    Node::text(format!("Larger than {} to save from here.", model::size(PASSED)), TextStyle::Muted)
+                }),
+                _ => None,
+            };
             // Beside the status, clear of the pane's handle at the right.
-            let mut right = vec![Node::row(std::iter::once(Node::text("Response", TextStyle::Title)).chain([status]).chain(save).collect())];
+            let mut right = vec![Node::row(std::iter::once(Node::text("Response", TextStyle::Title)).chain([status]).chain(save).chain(keep).collect())];
             let Some(Ok(a)) = answer else { return right };
-            let mut tabs = vec![Tab { id: "body".into(), label: "Body".into() }, Tab { id: "headers".into(), label: format!("Headers ({})", a.headers.len()) }];
+            let kind = content_type(a);
+            let page = kind.contains("html");
+            let picture = kind.starts_with("image/");
+            let mut tabs = vec![Tab { id: "body".into(), label: "Body".into() }];
+            if page || picture {
+                tabs.push(Tab { id: "preview".into(), label: "Preview".into() });
+            }
+            tabs.push(Tab { id: "headers".into(), label: format!("Headers ({})", a.headers.len()) });
             let scripted = !a.tests.is_empty();
             if scripted {
                 let passed = a.tests.iter().filter(|t| t.passed).count();
@@ -2126,6 +2192,7 @@ mod glue {
             }
             let at = match self.answer_tab {
                 "tests" if !scripted => "body",
+                "preview" if !(page || picture) => "body",
                 "cookies" if site.is_none() => "body",
                 t => t,
             };
@@ -2141,9 +2208,26 @@ mod glue {
                 }
                 return right;
             }
+            if at == "preview" {
+                let bytes = if a.raw.is_empty() { a.body.as_bytes() } else { &a.raw };
+                if picture && bytes.len() > PASSED {
+                    right.push(Node::text(format!("The image is larger than {} to show here; Save response keeps it.", model::size(PASSED)), TextStyle::Muted));
+                } else if picture {
+                    right.push(Node::Image { data: model::base64(bytes), height: Some(480.) });
+                } else {
+                    right.push(Node::text("The page opens in your browser, with its styles, images and scripts from its own address.", TextStyle::Muted));
+                    right.push(Node::Open { label: "Open in browser".into(), name: "response.html".into(), content: with_base(&a.body, &a.url) });
+                }
+                return right;
+            }
             if at == "headers" {
                 let rows = a.headers.iter().enumerate().map(|(i, (n, v))| Row { id: i.to_string(), cells: vec![n.clone(), v.clone()], status: None }).collect();
                 right.push(Node::Table { id: "answer-headers".into(), columns: vec!["Header".into(), "Value".into()], rows, selected: None, search: None, checked: None, copy: true });
+                return right;
+            }
+            if !a.raw.is_empty() {
+                let more = if page || picture { " See Preview, or" } else { "" };
+                right.push(Node::text(format!("{} of {}, not text.{more} Save response keeps it as it came.", model::size(a.raw.len()), if kind.is_empty() { "data" } else { kind.as_str() }), TextStyle::Muted));
                 return right;
             }
             if a.body.is_empty() {
@@ -2426,6 +2510,7 @@ mod glue {
                 "example-body" => self.edit_example(|x| x.body = text("body")),
                 "example-status" => self.edit_example(|x| x.status = value.split(' ').next().and_then(|c| c.parse().ok()).unwrap_or(x.status)),
                 "example-response-headers" => self.edit_example(|x| x.response_headers = rows()),
+                "save-response" => self.notice = Some((format!("Saved {value}."), false)),
                 "save-example" => {
                     let Some(Open::Request(ci, ri)) = self.current() else { return };
                     let Some(Some(Ok(a))) = self.active.map(|i| &self.tabs[i].1) else { return };
@@ -2577,7 +2662,7 @@ mod glue {
                 "query" => self.edit(|r| r.query = text("query")),
                 "variables" => self.edit(|r| r.variables = text("variables")),
                 "tab" => self.tab = ["params", "body", "headers", "auth", "scripts", "query", "variables", "settings"].into_iter().find(|t| *t == value).unwrap_or("params"),
-                "answer" => self.answer_tab = ["headers", "tests", "cookies"].into_iter().find(|t| *t == value).unwrap_or("body"),
+                "answer" => self.answer_tab = ["headers", "tests", "cookies", "preview"].into_iter().find(|t| *t == value).unwrap_or("body"),
                 "script-phase" => self.script_phase = if value == "Post-response" { "post" } else { "pre" },
                 "pre-script" => self.edit(|r| r.pre_script = text("script")),
                 "post-script" => self.edit(|r| r.post_script = text("script")),
