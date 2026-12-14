@@ -1,5 +1,5 @@
 id = "api-client"
-name = "API Client"
+name = "Portix API Client"
 version = "0.1.0"
 schema_version = 1
 # HTTP requests, reading its own files, save dialogs and text with several lines need Portix 0.1.12.
@@ -9,7 +9,7 @@ description = "Send HTTP requests and read the answers: status, time, headers an
 repository = "https://github.com/chimeramutate/fennec-api"
 
 [views.requests]
-label = "API Client"
+label = "Portix API Client"
 icon = "icons/api.svg"
 
 # Keeps your collections on this computer, readable by you only.

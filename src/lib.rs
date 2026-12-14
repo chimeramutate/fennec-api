@@ -710,6 +710,8 @@ mod glue {
                 let text = format!("{line} \u{b7} {} {} \u{b7} {} ms\n{sent}\n\nResponse headers{}\n\nResponse body\n{}", a.status, model::reason(a.status), a.millis, shown(&a.headers), a.body);
                 if a.status >= 400 { host::error(&text) } else { host::log(&text) }
             }
+            // The user's own Cancel is not a fault.
+            Err(e) if e == "Cancelled." => host::log(&format!("{line} \u{b7} {e}")),
             Err(e) => host::error(&format!("{line} \u{b7} {e}\n{sent}")),
         }
         answer
@@ -1935,7 +1937,7 @@ mod glue {
                     }
                 }
                 // A message on its own line, where it can wrap.
-                Some(Err(e)) => return vec![Node::text("Response", TextStyle::Title), Node::text(e.clone(), TextStyle::Error)],
+                Some(Err(e)) => return vec![Node::text("Response", TextStyle::Title), Node::text(e.clone(), if e == "Cancelled." { TextStyle::Muted } else { TextStyle::Error })],
                 None => Node::text("Press Send to see the response here.", TextStyle::Muted),
             };
             // A response that came back can be kept with its request, as Postman's Save as example does.
