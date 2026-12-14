@@ -90,6 +90,24 @@ impl Collection {
 
     /// As a request sees it: `env`'s variables over the collection's.
     /// As it goes to a file: its secret variables' values left out.
+    /// The requests under folder `under` in the order the tree shows them: each
+    /// folder's in turn, as they first appear, then the ones in `under` itself.
+    pub fn run_order(&self, under: &[String]) -> Vec<usize> {
+        let mut subs: Vec<&String> = Vec::new();
+        for r in self.requests.iter().filter(|r| r.folder.len() > under.len() && r.folder.starts_with(under)) {
+            if !subs.contains(&&r.folder[under.len()]) {
+                subs.push(&r.folder[under.len()]);
+            }
+        }
+        // The sidebar's order: folders first, each list by natural name.
+        subs.sort_by_cached_key(|f| natural(f));
+        let mut out: Vec<usize> = subs.into_iter().flat_map(|f| self.run_order(&[under, std::slice::from_ref(f)].concat())).collect();
+        let mut here: Vec<usize> = (0..self.requests.len()).filter(|i| self.requests[*i].folder == under).collect();
+        here.sort_by_cached_key(|i| natural(&self.requests[*i].name));
+        out.extend(here);
+        out
+    }
+
     pub fn stored(&self) -> Collection {
         Collection { variables: bare(&self.variables), ..self.clone() }
     }
@@ -801,6 +819,15 @@ mod tests {
         assert!(!serde_json::to_string(&Kv::new("a", "b")).unwrap().contains("secret"), "plain rows read as before");
         c.take_back(None, vec![Kv::new("base", "http://x"), Kv::new("token", "new")]);
         assert_eq!(c.variables[1], Kv { value: "new".into(), ..token });
+    }
+
+    #[test]
+    fn a_run_goes_in_the_tree_s_order() {
+        let r = |name: &str, folder: &[&str]| Request { folder: folder.iter().map(|s| s.to_string()).collect(), ..Request::new(name) };
+        let c = Collection { requests: vec![r("Request 10", &[]), r("b1", &["B"]), r("a2", &["A"]), r("aa1", &["A", "AA"]), r("a1", &["A"]), r("Request 2", &[])], ..Default::default() };
+        assert_eq!(c.run_order(&[]), [3, 4, 2, 1, 5, 0]);
+        assert_eq!(c.run_order(&["A".to_owned()]), [3, 4, 2]);
+        assert!(c.run_order(&["Z".to_owned()]).is_empty());
     }
 
     #[test]
