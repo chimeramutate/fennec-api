@@ -364,9 +364,13 @@ pub enum Kind {
     Http,
     /// A query and variables, sent as JSON in a POST.
     Graphql,
+    /// A connection that stays open: messages both ways.
+    Websocket,
+    /// A GET whose answer is read as server-sent events.
+    Sse,
 }
 
-pub const KINDS: [&str; 2] = ["HTTP", "GraphQL"];
+pub const KINDS: [&str; 4] = ["HTTP", "GraphQL", "WebSocket", "SSE"];
 
 impl Kind {
     pub fn label(self) -> &'static str {
@@ -374,7 +378,12 @@ impl Kind {
     }
 
     pub fn from_label(label: &str) -> Kind {
-        if label == KINDS[1] { Kind::Graphql } else { Kind::Http }
+        [Kind::Http, Kind::Graphql, Kind::Websocket, Kind::Sse][KINDS.iter().position(|k| *k == label).unwrap_or(0)]
+    }
+
+    /// Opened with Connect, not sent with Send.
+    pub fn streams(self) -> bool {
+        matches!(self, Kind::Websocket | Kind::Sse)
     }
 }
 
