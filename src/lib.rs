@@ -146,6 +146,8 @@ mod glue {
         filter: String,
         /// The collection and the folder in it picked to save to.
         at: Option<(usize, Vec<String>)>,
+        /// Asked for on closing its tab: the tab closes once saved.
+        close: bool,
     }
 
     struct State {
@@ -202,6 +204,8 @@ mod glue {
         environment: String,
         /// The environment asked about before it is deleted.
         dropping_env: Option<usize>,
+        /// Tabs being closed with changes not saved, asked about one by one.
+        closing: Vec<Open>,
         /// The last run, going on or done.
         run: Option<Run>,
         /// GraphQL schemas fetched this session, by the address asked.
@@ -498,7 +502,8 @@ mod glue {
     /// capitals on a line that opens and closes it.
     fn section(id: &str, label: &str, open: bool) -> Node {
         let style = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., padding_x: 6., padding_y: 8., radius: 4., hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() };
-        let caret = Node::Label { text: if open { "\u{25be}" } else { "\u{25b8}" }.into(), style: Style { width: Some(10.), text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] };
+        // An icon, not a typed triangle: Linux's font has none, and a fallback's is the wrong size.
+        let caret = Node::Icon { name: if open { "arrow_drop_down" } else { "arrow_right" }.into(), color: Some(Token::Muted), size: Some(16.) };
         let name = Node::Label { text: label.to_uppercase(), style: Style { text_size: Some(TextSize::Sm), bold: true, ..Style::default() }, marks: vec![] };
         bx(style, vec![caret, name], Some(id), "")
     }
@@ -590,6 +595,7 @@ mod glue {
             environments: Vec::new(),
             environment: String::new(),
             dropping_env: None,
+            closing: Vec::new(),
             run: None,
             schemas: HashMap::new(),
             live: Vec::new(),
@@ -690,7 +696,7 @@ mod glue {
         let input = |id: &str, value: String| one_field(id, id, &value);
         let timeout = if s.timeout_ms == 0 { String::new() } else { s.timeout_ms.to_string() };
         let mut out = vec![
-            item("Request timeout", "Milliseconds to wait for the whole answer. Empty waits 30 s; at most 600000.", input("timeout", timeout)),
+            item("Request timeout", "Milliseconds to wait for the whole answer, at most 600000. Empty waits as long as it takes; Cancel stops it.", input("timeout", timeout)),
             item("Follow redirects", "Off shows a 3xx answer as it is, with its Location and cookies.", on_off("follow-redirects", s.follow_redirects)),
             item("Verify SSL certificates", "Off accepts any certificate, for a server with its own.", on_off("verify-tls", s.verify_tls)),
             item("Proxy", "An http:// or https:// proxy for this request, as http://proxy.example.com:8080. Empty sends direct.", input("proxy", s.proxy.clone())),
@@ -909,7 +915,9 @@ mod glue {
     }
 
     fn settings_of(s: &model::Settings) -> http::Settings {
-        http::Settings { timeout_ms: s.timeout_ms, follow_redirects: s.follow_redirects, verify_tls: s.verify_tls, proxy: s.proxy.trim().to_owned() }
+        // Empty waits with no limit, as Postman's 0 does.
+        let timeout_ms = if s.timeout_ms == 0 { u32::MAX } else { s.timeout_ms };
+        http::Settings { timeout_ms, follow_redirects: s.follow_redirects, verify_tls: s.verify_tls, proxy: s.proxy.trim().to_owned() }
     }
 
     /// A new access token for `o`, by its refresh token when it has one, else
@@ -997,7 +1005,7 @@ mod glue {
         let at = match items.iter().position(|i| i.id == id) {
             Some(at) => at,
             None => {
-                items.push(TreeItem { id, label: name.clone(), open: true, opens: true, menu: menu.to_vec(), drag: true, ..Default::default() });
+                items.push(TreeItem { id, label: name.clone(), open: true, opens: true, folds: true, menu: menu.to_vec(), drag: true, ..Default::default() });
                 items.len() - 1
             }
         };
@@ -1278,6 +1286,38 @@ mod glue {
             };
             if let Some(open) = self.current() {
                 self.open(open);
+            }
+        }
+
+        /// Whether `open` is a draft changed since it was made, so closing it loses something.
+        fn unsaved(&self, open: Open) -> bool {
+            matches!(open, Open::Draft(_)) && self.request(open).is_some_and(|(_, r)| *r != Request::new(&r.name))
+        }
+
+        /// Closes the tab showing `open`, if one does.
+        fn close_open(&mut self, open: Open) {
+            if let Some(i) = self.tabs.iter().position(|(o, _)| *o == open) {
+                self.close(i);
+            }
+        }
+
+        /// Closes tabs `picked`; without `force`, those with changes not saved
+        /// stay open, and Portix asks about each in turn, as Postman does.
+        fn close_tabs(&mut self, picked: Vec<usize>, force: bool) {
+            let opens: Vec<Open> = picked.into_iter().filter_map(|i| self.tabs.get(i).map(|(o, _)| *o)).collect();
+            let (ask, now): (Vec<Open>, Vec<Open>) = opens.into_iter().partition(|o| !force && self.unsaved(*o));
+            for o in now {
+                self.close_open(o);
+            }
+            self.closing = ask;
+            self.ask_next_close();
+        }
+
+        /// Shows the next tab asked about, so its request is in view behind the question.
+        fn ask_next_close(&mut self) {
+            self.closing.retain(|o| self.tabs.iter().any(|(t, _)| t == o));
+            if let Some(&o) = self.closing.first() {
+                self.open(o);
             }
         }
 
@@ -1717,7 +1757,7 @@ mod glue {
             // What failed, by request, under the table.
             for r in &run.ran {
                 for t in r.tests.iter().filter(|t| !t.passed) {
-                    main.push(Node::text(format!("\u{2717} {} \u{b7} {}: {}", r.name, t.name, t.message), TextStyle::Error));
+                    main.push(Node::text(format!("\u{00D7} {} \u{b7} {}: {}", r.name, t.name, t.message), TextStyle::Error));
                 }
             }
         }
@@ -1918,12 +1958,12 @@ mod glue {
                                 })
                                 .collect();
                             let opens = !examples.is_empty();
-                            place(&mut children, ci, &r.folder, 0, TreeItem { id: format!("{ci}/{ri}"), label: r.name.clone(), tag: tag.into(), tone, children: examples, open: opens, opens, menu: ["Duplicate", "Copy", "Rename", "Delete"].map(String::from).to_vec(), drag: true, editing: self.renaming.as_deref() == Some(format!("{ci}/{ri}").as_str()), ..Default::default() }, &folder_menu);
+                            place(&mut children, ci, &r.folder, 0, TreeItem { id: format!("{ci}/{ri}"), label: r.name.clone(), tag: tag.into(), tone, children: examples, open: opens, opens, folds: opens, menu: ["Duplicate", "Copy", "Rename", "Delete"].map(String::from).to_vec(), drag: true, editing: self.renaming.as_deref() == Some(format!("{ci}/{ri}").as_str()), ..Default::default() }, &folder_menu);
                         }
                         sort(&mut children);
                         let id = format!("c{ci}");
                         let editing = self.renaming.as_deref() == Some(id.as_str());
-                        TreeItem { id, label: c.name.clone(), children, open: true, opens: true, editing, menu: ["Add request", "Run", "Share", "Duplicate", "Copy"].map(String::from).into_iter().chain(paste).chain(["Rename", "Move to folder…", "Reload", "Delete"].map(String::from)).collect(), menu_folder: vec!["Move to folder…".into()], ..Default::default() }
+                        TreeItem { id, label: c.name.clone(), children, open: true, opens: true, folds: true, editing, menu: ["Add request", "Run", "Share", "Duplicate", "Copy"].map(String::from).into_iter().chain(paste).chain(["Rename", "Move to folder…", "Reload", "Delete"].map(String::from)).collect(), menu_folder: vec!["Move to folder…".into()], ..Default::default() }
                     })
                     .collect();
                 let selected = self.current().map(|o| match o {
@@ -1971,9 +2011,19 @@ mod glue {
                     let label = if s.request.url.trim().is_empty() { s.request.name.clone() } else { model::short(&s.request.url) };
                     let when = ago(now().saturating_sub(s.at));
                     if groups.last().is_none_or(|g| g.label != when) {
-                        groups.push(TreeItem { id: format!("g{}", groups.len()), label: when.into(), open: true, opens: true, menu: vec!["Clear history".into()], ..Default::default() });
+                        groups.push(TreeItem { id: format!("g{}", groups.len()), label: when.into(), open: true, opens: true, folds: true, menu: vec!["Clear history".into()], ..Default::default() });
                     }
-                    let leaf = TreeItem { id: i.to_string(), label, tag: tag.into(), tone, menu: menu.clone(), ..Default::default() };
+                    // The answer's status at the line's end, coloured as the response pane colours it.
+                    let (badge, badge_tone) = match s.status {
+                        Some(code) => (code.to_string(), Some(match code {
+                            200..=299 => Status::Ok,
+                            300..=399 => Status::Neutral,
+                            400..=499 => Status::Warning,
+                            _ => Status::Error,
+                        })),
+                        None => ("Failed".into(), Some(Status::Error)),
+                    };
+                    let leaf = TreeItem { id: i.to_string(), label, tag: tag.into(), tone, menu: menu.clone(), badge, badge_tone, ..Default::default() };
                     groups.last_mut().expect("pushed above").children.push(leaf);
                 }
                 if self.history.is_empty() {
@@ -2013,7 +2063,8 @@ mod glue {
                         },
                     })
                     .collect();
-                let tabs = Node::Tabs { id: "open".into(), tabs, selected: self.active.map(|i| i.to_string()), closable: true, add: Some("New HTTP request".into()) };
+                let menu = ["Close", "Close others", "Close to the right", "Close all", "Force close", "Force close all"].map(String::from).to_vec();
+                let tabs = Node::Tabs { id: "open".into(), tabs, selected: self.active.map(|i| i.to_string()), closable: true, add: Some("New HTTP request".into()), menu };
                 // The environment at the tabs' right, as in Postman: it holds for every request.
                 let env = (!self.environments.is_empty()).then(|| {
                     let options = std::iter::once(NO_ENV.to_owned()).chain(self.environments.iter().map(|e| e.name.clone())).collect();
@@ -2070,7 +2121,7 @@ mod glue {
             if let Some((c, r)) = coded {
                 let page = main.drain(start..).collect();
                 let side = if self.coding { self.code_panel(c, r) } else { vec![] };
-                main.push(Node::Aside { id: "snippet".into(), main: page, side, open: self.coding, toggle: Some("code-panel".into()), tip: Some("the code snippet".into()) });
+                main.push(Node::Aside { id: "snippet".into(), main: page, side, open: self.coding, toggle: Some("code-panel".into()), tip: Some("the code snippet".into()), icon: Some("code".into()) });
             }
             if let Some(ci) = self.dropping {
                 let name = self.collections.get(ci).map_or("", |(_, c)| c.name.as_str());
@@ -2120,13 +2171,30 @@ mod glue {
                     confirm: "Delete".into(),
                 });
             }
-            // Cmd+S on a draft asks where to save it, as Postman does.
-            if matches!(self.current(), Some(Open::Draft(_))) {
-                let keys = ["cmd-s", "ctrl-s"].map(|k| Key { keys: k.into(), event: "save-ask".into() }).to_vec();
+            // Keys as in Postman: Cmd+Enter sends, Cmd+S asks where to save a draft, Cmd+T opens a new request.
+            let request = self.current().is_some_and(|o| self.request(o).is_some());
+            let draft = matches!(self.current(), Some(Open::Draft(_)));
+            let keys: Vec<Key> = [("enter", "send", request), ("s", "save-ask", draft), ("t", "open-add", true)]
+                .into_iter()
+                .filter(|(.., on)| *on && self.saving.is_none() && self.closing.is_empty())
+                .flat_map(|(k, event, _)| ["cmd", "ctrl"].map(|m| Key { keys: format!("{m}-{k}"), event: event.into() }))
+                .collect();
+            if !keys.is_empty() {
                 main = vec![Node::Box { style: Style { grow: true, full_width: true, gap: 12., ..Style::default() }, children: main, click: None, value: String::new(), copy: None, tip: None, keys, pick: None }];
             }
             if let Some(saving) = &self.saving {
                 main.push(self.save_dialog(saving));
+            } else if let Some((_, r)) = self.closing.first().and_then(|o| self.request(*o)) {
+                let more = self.closing.len() - 1;
+                let text = if more == 0 { "Your changes are lost if you don't save them.".to_owned() } else { format!("Your changes are lost if you don't save them. {more} more tab{} with changes {} next.", if more == 1 { "" } else { "s" }, if more == 1 { "comes" } else { "come" }) };
+                let body = vec![
+                    Node::Label { text, style: Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] },
+                    bx(Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Between), ..Style::default() }, vec![
+                        dialog_button("closing-discard", "Don't save", false, true),
+                        bx(Style { direction: Direction::Row, gap: 8., ..Style::default() }, vec![dialog_button("closing-cancel", "Cancel", false, true), dialog_button("closing-save", "Save", true, true)], None, ""),
+                    ], None, ""),
+                ];
+                main.push(overlay(dialog_card(&format!("Save changes to {}?", r.name), "closing-cancel", body), "closing-cancel"));
             }
             if let Some((_, c)) = self.sharing.and_then(|ci| self.collections.get(ci)) {
                 main.push(share_dialog(c, self.share_format));
@@ -2257,7 +2325,7 @@ mod glue {
                     },
                 })
                 .collect();
-            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None }];
+            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![] }];
             match tab {
                 "auth" => {
                     left.push(Node::row(vec![Node::Select { id: "auth".into(), label: "Type".into(), options: model::AUTHS.map(String::from).to_vec(), selected: Some(r.auth.label().into()) }]));
@@ -2438,14 +2506,14 @@ mod glue {
                 t => t,
             };
             if let (Some(kept), "cookies") = (&site, at) {
-                right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None });
+                right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![] });
                 right.extend(self.cookie_rows(kept, &a.url));
                 return right;
             }
-            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None });
+            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![] });
             if at == "tests" {
                 for t in &a.tests {
-                    right.push(if t.passed { Node::text(format!("\u{2713} {}", t.name), TextStyle::Body) } else { Node::text(format!("\u{2717} {}: {}", t.name, t.message), TextStyle::Error) });
+                    right.push(if t.passed { Node::text(format!("\u{2713} {}", t.name), TextStyle::Body) } else { Node::text(format!("\u{00D7} {}: {}", t.name, t.message), TextStyle::Error) });
                 }
                 return right;
             }
@@ -2551,7 +2619,7 @@ mod glue {
                 Tab { id: "headers".into(), label: count("Headers", on(&x.headers)) },
                 Tab { id: "body".into(), label: if x.body.is_empty() { "Body".into() } else { "Body \u{2022}".into() } },
             ];
-            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None }];
+            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![] }];
             left.push(match tab {
                 "headers" => pairs("example-headers", &x.headers, "Key"),
                 "body" => live("example-body", vec![Field { multiline: true, wrap: true, ..field("body", "", &x.body) }]),
@@ -2586,7 +2654,7 @@ mod glue {
             let mut right = vec![bx(head, vec![Node::text("Response", TextStyle::Title), bx(Style::default(), status, None, "")], None, "")];
             let at = if self.answer_tab == "headers" { "headers" } else { "body" };
             let tabs = vec![Tab { id: "body".into(), label: "Body".into() }, Tab { id: "headers".into(), label: count("Headers", on(&x.response_headers)) }];
-            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None });
+            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![] });
             right.push(if at == "headers" {
                 pairs("example-response-headers", &x.response_headers, "Key")
             } else {
@@ -2606,7 +2674,7 @@ mod glue {
         fn settings_page(&self, main: &mut Vec<Node>, c: &Collection) {
             let tab = |id: &str, label: &str| Tab { id: id.into(), label: label.into() };
             let tabs = vec![tab("overview", "Overview"), tab("auth", "Authorization"), tab("variables", "Variables"), tab("scripts", "Scripts")];
-            main.push(Node::Tabs { id: "collection-tab".into(), tabs, selected: Some(self.collection_tab.into()), closable: false, add: None });
+            main.push(Node::Tabs { id: "collection-tab".into(), tabs, selected: Some(self.collection_tab.into()), closable: false, add: None, menu: vec![] });
             match self.collection_tab {
                 "auth" => {
                     main.push(Node::text("Requests whose auth is Inherit use this.", TextStyle::Muted));
@@ -2692,7 +2760,7 @@ mod glue {
                 "save-ask" => {
                     if let Some(Open::Draft(i)) = self.current() {
                         let name = self.drafts.requests[i].name.clone();
-                        self.saving = Some(Saving { draft: i, name, filter: String::new(), at: None });
+                        self.saving = Some(Saving { draft: i, name, filter: String::new(), at: None, close: false });
                     }
                 }
                 "save-name" | "save-filter" | "save-at" | "save-new-collection" => {
@@ -2719,7 +2787,7 @@ mod glue {
                 }
                 "save-cancel" => self.saving = None,
                 "save-do" => {
-                    let Some(Saving { draft, mut name, at: Some((ci, folder)), .. }) = self.saving.take() else { return };
+                    let Some(Saving { draft, mut name, at: Some((ci, folder)), close, .. }) = self.saving.take() else { return };
                     // Enter in the name field sends the name as typed, even within the pause after typing.
                     if !value.is_empty() {
                         name = value.to_owned();
@@ -2737,6 +2805,10 @@ mod glue {
                         }
                     }
                     self.open(saved);
+                    if close {
+                        self.close_open(saved);
+                        self.ask_next_close();
+                    }
                 }
                 "new-graphql" => self.new_request(Kind::Graphql),
                 "new-ws" => self.new_request(Kind::Websocket),
@@ -2824,9 +2896,40 @@ mod glue {
                 }
                 "open-close" => {
                     if let Ok(i) = value.parse::<usize>() {
-                        self.close(i);
+                        self.close_tabs(vec![i], false);
                     }
                 }
+                "open-menu" => {
+                    let Some(i) = form["item"].as_str().and_then(|i| i.parse::<usize>().ok()).filter(|i| *i < self.tabs.len()) else { return };
+                    let all = (0..self.tabs.len()).collect::<Vec<_>>();
+                    let (picked, force) = match form["action"].as_str().unwrap_or_default() {
+                        "Close" => (vec![i], false),
+                        "Force close" => (vec![i], true),
+                        "Close others" => (all.into_iter().filter(|t| *t != i).collect(), false),
+                        "Close to the right" => (all[i + 1..].to_vec(), false),
+                        "Close all" => (all, false),
+                        "Force close all" => (all, true),
+                        _ => return,
+                    };
+                    self.close_tabs(picked, force);
+                }
+                "closing-save" => {
+                    let Some(&first) = self.closing.first() else { return };
+                    self.closing.remove(0);
+                    if let Open::Draft(i) = first {
+                        self.open(first);
+                        let name = self.drafts.requests[i].name.clone();
+                        self.saving = Some(Saving { draft: i, name, filter: String::new(), at: None, close: true });
+                    }
+                }
+                "closing-discard" => {
+                    if !self.closing.is_empty() {
+                        let gone = self.closing.remove(0);
+                        self.close_open(gone);
+                    }
+                    self.ask_next_close();
+                }
+                "closing-cancel" => self.closing.clear(),
                 "tree-rename" => {
                     let name = text("name").trim().to_owned();
                     let item = self.renaming.take().and_then(|i| self.item(&i));
@@ -2856,7 +2959,10 @@ mod glue {
                 },
                 "url" => self.edit(|r| r.url = text("url").trim().to_owned()),
                 "send" => {
-                    self.edit(|r| r.url = text("url").trim().to_owned());
+                    // Cmd+Enter sends no fields: the address is as last typed.
+                    if !value.is_empty() {
+                        self.edit(|r| r.url = text("url").trim().to_owned());
+                    }
                     if self.current().and_then(|o| self.request(o)).is_some_and(|(_, r)| r.kind.streams()) {
                         self.connect();
                     } else {
