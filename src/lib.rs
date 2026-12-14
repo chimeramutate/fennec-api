@@ -8,6 +8,8 @@ pub mod cookies;
 pub mod curl;
 pub mod disk;
 pub mod export;
+pub mod graphql;
+pub mod import;
 pub mod model;
 pub mod postman;
 pub mod script;
@@ -17,12 +19,14 @@ pub mod snippet;
 mod glue {
     use std::cell::RefCell;
 
-    use portix_extension::guest::portix::extension::{files, folders, host, http, secrets, storage};
+    use portix_extension::guest::portix::extension::{files, folders, host, http, secrets, storage, streams};
     use portix_extension::guest::{Guest, export_extension};
     use portix_extension::ui::{Direction, Field, Hover, Key, Node, Pair, Pick, Place, Row, Status, Style, Tab, TextSize, TextStyle, Token, TreeItem};
 
     use crate::model::{self, Auth, BodyMode, Collection, Environment, Folder, Kind, Kv, OAuth2, Request};
-    use crate::{auth, cookies, curl, disk, export, postman, script, snippet};
+    use std::collections::HashMap;
+
+    use crate::{auth, cookies, curl, disk, export, graphql, import, postman, script, snippet};
 
     /// The folder of each collection, in the order shown; a `cN.json` from before folders is moved into one.
     const KEY: &str = "collections";
@@ -42,6 +46,10 @@ mod glue {
     const JAR: &str = "cookies.json";
     /// The most of an answer's body shown; the rest is cut.
     const SHOWN: usize = 1 << 20;
+    /// The most of a body put in the page to save or preview, in base64 a third more:
+    /// the page Portix draws holds at most 4 MB.
+    // ponytail: a host-kept copy of the body would lift this.
+    const PASSED: usize = 1 << 20;
     /// The body kinds as their radios say them, in Postman's words.
     /// The body radios, as Postman shows them; raw has a language beside it.
     const BODY_CHOICES: [&str; 5] = ["none", "form-data", "x-www-form-urlencoded", "raw", "binary"];
@@ -54,6 +62,8 @@ mod glue {
         millis: u32,
         headers: Vec<(String, String)>,
         body: String,
+        /// The bytes as they came, when they are not text (an image, a PDF).
+        raw: Vec<u8>,
         /// What the post-response scripts recorded.
         tests: Vec<script::Test>,
     }
@@ -92,6 +102,42 @@ mod glue {
         millis: u32,
         tests: Vec<script::Test>,
     }
+
+    /// A WebSocket's or event stream's connection, and what went each way.
+    #[derive(Default)]
+    struct Live {
+        /// Set while connected.
+        id: Option<u32>,
+        /// (kind, milliseconds since connecting, text), oldest first; "sent" for ours.
+        lines: Vec<(String, u32, String)>,
+        /// When connecting began, for the time of what we send.
+        started: Option<std::time::Instant>,
+    }
+
+    impl Live {
+        fn ms(&self) -> u32 {
+            self.started.map_or(0, |t| u32::try_from(t.elapsed().as_millis()).unwrap_or(u32::MAX))
+        }
+
+        fn end(&mut self, why: &str) {
+            if let Some(id) = self.id.take() {
+                streams::close(id);
+                let at = self.ms();
+                self.lines.push(("close".into(), at, why.into()));
+            }
+        }
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            if let Some(id) = self.id {
+                streams::close(id);
+            }
+        }
+    }
+
+    /// The most lines a connection keeps; older ones go.
+    const LINES_MAX: usize = 500;
 
     /// The Save request dialog for a draft.
     struct Saving {
@@ -158,6 +204,10 @@ mod glue {
         dropping_env: Option<usize>,
         /// The last run, going on or done.
         run: Option<Run>,
+        /// GraphQL schemas fetched this session, by the address asked.
+        schemas: HashMap<String, Result<graphql::Schema, String>>,
+        /// WebSockets and event streams, by the tab they belong to.
+        live: Vec<(Open, Live)>,
         /// The + menu's Request shows its kinds.
         requesting: bool,
         /// The sidebar's Collections, Environments and History sections that are closed.
@@ -397,7 +447,7 @@ mod glue {
         }
         body.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::End), gap: 8., ..Style::default() }, vec![
             dialog_button("share-cancel", "Cancel", false, true),
-            Node::Save { id: "export".into(), label: "Export…".into(), name, content },
+            Node::Save { id: "export".into(), label: "Export…".into(), name, content, base64: false },
         ], None, ""));
         overlay(dialog_card(&format!("Share {}", c.name), "share-cancel", body), "share-cancel")
     }
@@ -470,15 +520,24 @@ mod glue {
             bx(line.clone(), [icon, text(label)].into_iter().chain(more).collect(), Some(id), "")
         };
         // A request's kinds, under Request and set in from it.
-        let kind = |id: &str, tag: &str, tone: Token, label: &str| {
-            let tag = Node::Label { text: tag.into(), style: Style { width: Some(32.), text_size: Some(TextSize::Xs), bold: true, mono: true, text_color: Some(tone), ..Style::default() }, marks: vec![] };
-            bx(Style { padding_x: 28., ..line.clone() }, vec![tag, text(label)], Some(id), "")
+        // Its icon in its colour, its name, and the tag the tree shows it by.
+        let kind = |id: &str, icon: &str, tag: &str, tone: Token, label: &str| {
+            let icon = Node::Icon { name: icon.into(), color: Some(tone), size: Some(15.) };
+            let tag = Node::Label { text: tag.into(), style: Style { text_size: Some(TextSize::Xs), bold: true, mono: true, text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] };
+            // Set in under Request: a gap the width of Request's icon less the line's gap.
+            let indent = bx(Style { width: Some(6.), ..Style::default() }, vec![], None, "");
+            bx(line.clone(), vec![indent, icon, text(label), tag], Some(id), "")
         };
         let mut add = vec![icon_button("new-menu", "add", "New", None)];
         if adding {
             let mut items = vec![item("new-request-menu", "sync_alt", "Request", Some(if requesting { "arrow_drop_up" } else { "arrow_drop_down" }))];
             if requesting {
-                items.extend([kind("new-http", "HTTP", Token::Accent, "HTTP"), kind("new-graphql", "GQL", Token::Amber, "GraphQL")]);
+                items.extend([
+                    kind("new-http", "public", "HTTP", Token::Accent, "HTTP"),
+                    kind("new-graphql", "graphql", "GQL", Token::Amber, "GraphQL"),
+                    kind("new-ws", "cable", "WS", Token::Accent, "WebSocket"),
+                    kind("new-sse", "rss_feed", "SSE", Token::Amber, "Event stream"),
+                ]);
             }
             items.extend([item("new-collection", "folder", "Collection", None), item("env-add", "layers", "Environment", None)]);
             // A collection kept in a folder of the user's, as a team keeps one in git.
@@ -499,7 +558,7 @@ mod glue {
             filter.push(icon_button("find-clear", "close", "Clear (Esc)", None));
         }
         let filter = keyed(bx(Style { grow: true, padding_x: 8., gap: 2., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceDark), ..row.clone() }, filter, None, ""), "escape", "find-clear");
-        bx(Style { gap: 4., padding_y: 4., ..row }, vec![filter, bx(Style::default(), add, None, ""), icon_button("import", "download", "Import a Postman collection or environment", Some(Pick::Text))], None, "")
+        bx(Style { gap: 4., padding_y: 4., ..row }, vec![filter, bx(Style::default(), add, None, ""), icon_button("import", "download", "Import a collection (Postman, Insomnia, Bruno, OpenAPI) or a Postman environment", Some(Pick::Text))], None, "")
     }
 
     thread_local! {
@@ -532,6 +591,8 @@ mod glue {
             environment: String::new(),
             dropping_env: None,
             run: None,
+            schemas: HashMap::new(),
+            live: Vec::new(),
             requesting: false,
             folded: [false; 3],
             history: Vec::new(),
@@ -644,6 +705,57 @@ mod glue {
         Field { name: name.into(), label: label.into(), value: value.into(), ..Default::default() }
     }
 
+    /// What a WebSocket or event stream brought, newest first, beside the request.
+    fn stream_pane(kind: Kind, live: Option<&Live>) -> Vec<Node> {
+        let connected = live.is_some_and(|l| l.id.is_some());
+        let pill = Style { padding_x: 6., padding_y: 1., radius: 4., background: Some(if connected { Token::Accent } else { Token::SurfaceCard }), text_color: Some(if connected { Token::Bg } else { Token::Muted }), text_size: Some(TextSize::Sm), bold: true, ..Style::default() };
+        let clear = Style { padding_x: 6., padding_y: 2., radius: 4., text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() };
+        let lines = live.map_or(&[][..], |l| &l.lines[..]);
+        let mut head = vec![bx(pill, vec![label_node(if connected { "Connected" } else { "Not connected" })], None, "")];
+        if !lines.is_empty() {
+            head.push(bx(clear, vec![label_node("Clear")], Some("stream-clear"), ""));
+        }
+        let head = bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., ..Style::default() }, head, None, "");
+        if lines.is_empty() {
+            let hint = match kind {
+                Kind::Websocket => "Press Connect, then send messages from the Message tab. What comes back shows here.",
+                _ => "Press Connect to read the server's events here as they come.",
+            };
+            return vec![head, Node::text(hint, TextStyle::Muted)];
+        }
+        // One compact line each: what it was, when, and the text; a click copies the text.
+        let rows = lines
+            .iter()
+            .rev()
+            .map(|(k, at, text)| {
+                let (label, tone) = match k.as_str() {
+                    "sent" => ("\u{2191} Sent", Token::Amber),
+                    "text" | "event" => ("\u{2193} Received", Token::Accent),
+                    "binary" => ("\u{2193} Binary", Token::Accent),
+                    "open" => ("Connected", Token::Muted),
+                    "close" => ("Closed", Token::Muted),
+                    _ => ("Error", Token::Danger),
+                };
+                let small = |t: String, width: f32, color: Token, mono: bool| Node::Label { text: t, style: Style { width: Some(width), text_size: Some(TextSize::Xs), text_color: Some(color), mono, ..Style::default() }, marks: vec![] };
+                // ponytail: a long message shows its start; the click copies it whole.
+                let shown: String = text.chars().take(2000).collect();
+                let message = Node::Label { text: shown, style: Style { grow: true, mono: true, text_size: Some(TextSize::Xs), ..Style::default() }, marks: vec![] };
+                Node::Box {
+                    style: Style { direction: Direction::Row, gap: 10., padding_x: 10., padding_y: 5., full_width: true, hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() },
+                    children: vec![small(label.into(), 72., tone, false), small(format!("{}.{:03}s", at / 1000, at % 1000), 56., Token::Muted, true), message],
+                    click: None,
+                    value: String::new(),
+                    copy: Some(text.clone()),
+                    tip: Some("Copy the message".into()),
+                    keys: vec![],
+                    pick: None,
+                }
+            })
+            .collect();
+        let list = Node::Scroll { id: "stream-lines".into(), style: Style { grow: true, full_width: true, border: Some(Token::Border), radius: 6., padding_y: 2., ..Style::default() }, children: rows, lazy: false };
+        vec![head, list]
+    }
+
     /// A form whose every keystroke is kept: no button.
     fn live(id: &str, fields: Vec<Field>) -> Node {
         Node::Form { id: id.into(), fields, submit: String::new(), inline: false, change: Some(id.into()) }
@@ -651,8 +763,11 @@ mod glue {
 
     /// The short tag and its tone shown before a request's name.
     fn tag(r: &Request) -> (&'static str, Option<Status>) {
-        if r.kind == Kind::Graphql {
-            return ("GQL", None);
+        match r.kind {
+            Kind::Graphql => return ("GQL", None),
+            Kind::Websocket => return ("WS", None),
+            Kind::Sse => return ("SSE", None),
+            Kind::Http => {}
         }
         match r.method.as_str() {
             "GET" => ("GET", Some(Status::Ok)),
@@ -666,10 +781,12 @@ mod glue {
     }
 
     /// The request tabs for a kind of request.
-    fn request_tabs(kind: Kind) -> [&'static str; 6] {
+    fn request_tabs(kind: Kind) -> &'static [&'static str] {
         match kind {
-            Kind::Http => ["params", "body", "headers", "auth", "scripts", "settings"],
-            Kind::Graphql => ["query", "variables", "headers", "auth", "scripts", "settings"],
+            Kind::Http => &["params", "body", "headers", "auth", "scripts", "settings"],
+            Kind::Graphql => &["query", "variables", "schema", "headers", "auth", "scripts", "settings"],
+            Kind::Websocket => &["message", "params", "headers", "auth"],
+            Kind::Sse => &["params", "headers", "auth"],
         }
     }
 
@@ -709,7 +826,7 @@ mod glue {
             model::Payload::Parts(parts) => http::Payload::Parts(parts.into_iter().map(|(name, value, file)| http::Part { name, value, file }).collect()),
             model::Payload::File(path) => http::Payload::File(path),
         });
-        let mut got = http::send_with(&wire, &settings, payload.as_ref());
+        let mut got = http::send_bytes(&wire, &settings, payload.as_ref());
         // Digest answers the server's challenge, so it takes a 401 first.
         if let (Auth::Digest { username, password }, Ok(a)) = (&auth, &got) {
             let challenge = a.headers.iter().find(|h| a.status == 401 && h.name.eq_ignore_ascii_case("www-authenticate")).map(|h| h.value.clone());
@@ -718,20 +835,21 @@ mod glue {
             let _ = getrandom::getrandom(&mut nonce);
             if let Some(header) = challenge.and_then(|ch| auth::digest(&ch, &wire.method, path, username, password, &auth::hex(&nonce))) {
                 wire.headers.push(http::Header { name: "Authorization".into(), value: header });
-                got = http::send_with(&wire, &settings, payload.as_ref());
+                got = http::send_bytes(&wire, &settings, payload.as_ref());
             }
         }
-        let answer = got.map(|a| Answer {
-            url,
-            status: a.status,
-                millis: a.millis,
-                headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(),
-                body: a.body,
-                ..Answer::default()
-            });
+        let answer = got.map(|a| {
+            // Text as text; other bytes kept as they are, with a readable stand-in for scripts.
+            let (body, raw) = match String::from_utf8(a.body) {
+                Ok(text) => (text, Vec::new()),
+                Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), e.into_bytes()),
+            };
+            Answer { url, status: a.status, millis: a.millis, headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(), body, raw, ..Answer::default() }
+        });
         match &answer {
             Ok(a) => {
-                let text = format!("{line} \u{b7} {} {} \u{b7} {} ms\n{sent}\n\nResponse headers{}\n\nResponse body\n{}", a.status, model::reason(a.status), a.millis, shown(&a.headers), a.body);
+                let body = if a.raw.is_empty() { a.body.clone() } else { format!("{}, not text", model::size(a.raw.len())) };
+                let text = format!("{line} \u{b7} {} {} \u{b7} {} ms\n{sent}\n\nResponse headers{}\n\nResponse body\n{body}", a.status, model::reason(a.status), a.millis, shown(&a.headers));
                 if a.status >= 400 { host::error(&text) } else { host::log(&text) }
             }
             // The user's own Cancel is not a fault.
@@ -747,6 +865,46 @@ mod glue {
         if let Auth::Aws { access_key, secret_key, region, service, session_token } = auth {
             let key = auth::AwsKey { access: access_key, secret: secret_key, region, service, token: session_token };
             auth::aws_sign(method, url, headers, body, &key, &auth::amz_date(now()));
+        }
+    }
+
+    /// The answer's Content-Type, without its parameters, in lower case.
+    fn content_type(a: &Answer) -> String {
+        a.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()).unwrap_or_default()
+    }
+
+    /// A file name for the body: the address's last part when it has an extension, else one from its type.
+    fn response_file(a: &Answer) -> String {
+        let last = a.url.split(['?', '#']).next().unwrap_or_default().rsplit('/').next().unwrap_or_default();
+        if last.contains('.') && !last.starts_with('.') && last.len() < 100 {
+            return last.to_owned();
+        }
+        let ext = match content_type(a).as_str() {
+            t if t.contains("json") => "json",
+            t if t.contains("html") => "html",
+            t if t.contains("xml") => "xml",
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            "image/svg+xml" => "svg",
+            "application/pdf" => "pdf",
+            t if t.starts_with("text/") => "txt",
+            _ if a.raw.is_empty() => "txt",
+            _ => "bin",
+        };
+        format!("response.{ext}")
+    }
+
+    /// A page with a `<base>` to its own address, so its relative links and styles load from there.
+    fn with_base(html: &str, url: &str) -> String {
+        if html.to_ascii_lowercase().contains("<base") {
+            return html.to_owned();
+        }
+        let tag = format!("<base href=\"{}\">", url.replace('"', "%22"));
+        match html.to_ascii_lowercase().find("<head") .and_then(|at| html[at..].find('>').map(|end| at + end + 1)) {
+            Some(at) => format!("{}{tag}{}", &html[..at], &html[at..]),
+            None => format!("{tag}{html}"),
         }
     }
 
@@ -1111,7 +1269,8 @@ mod glue {
             if i >= self.tabs.len() {
                 return;
             }
-            self.tabs.remove(i);
+            let (gone, _) = self.tabs.remove(i);
+            self.live.retain(|(o, _)| *o != gone);
             self.active = match self.active {
                 _ if self.tabs.is_empty() => None,
                 Some(a) if a > i || a == self.tabs.len() => Some(a - 1),
@@ -1127,6 +1286,10 @@ mod glue {
             let active = self.current();
             self.tabs.retain(|(o, _)| !gone(*o));
             for (o, _) in &mut self.tabs {
+                *o = shift(*o);
+            }
+            self.live.retain(|(o, _)| !gone(*o));
+            for (o, _) in &mut self.live {
                 *o = shift(*o);
             }
             let kept = active.filter(|o| !gone(*o)).map(&shift);
@@ -1174,11 +1337,12 @@ mod glue {
         fn new_request_in(&mut self, kind: Kind, ci: usize, folder: Vec<String>) {
             let c = &mut self.collections[ci].1;
             let name = format!("Request {}", c.requests.len() + 1);
-            let mut r = if kind == Kind::Graphql { Request::new_graphql(&name) } else { Request::new(&name) };
+            let mut r = if kind == Kind::Graphql { Request::new_graphql(&name) } else { Request { kind, ..Request::new(&name) } };
             r.folder = folder;
             c.requests.push(r);
             let ri = c.requests.len() - 1;
             self.save(ci);
+            self.tab = request_tabs(kind)[0];
             self.open(Open::Request(ci, ri));
         }
 
@@ -1279,7 +1443,7 @@ mod glue {
                 self.open(Open::Environment(self.environments.len() - 1));
                 return;
             }
-            match postman::import(text) {
+            match import::any(text) {
                 Ok((c, left_out)) => {
                     let (name, count, scripts) = (c.name.clone(), c.requests.len(), c.script_count());
                     let choose = choose_again(&c.requests);
@@ -1338,6 +1502,78 @@ mod glue {
                 }
             }
             Ok(())
+        }
+
+        /// Connects the open WebSocket or event stream, or disconnects it.
+        fn connect(&mut self) {
+            let Some(open) = self.current() else { return };
+            if let Some((_, l)) = self.live.iter_mut().find(|(o, l)| *o == open && l.id.is_some()) {
+                l.end("Disconnected.");
+                return;
+            }
+            if let Err(e) = self.token(open, false) {
+                self.notice = Some((e, true));
+                return;
+            }
+            let Some((c, r)) = self.request(open) else { return };
+            let wire = r.wire(&c.resolved(self.env()));
+            let i = match self.live.iter().position(|(o, _)| *o == open) {
+                Some(i) => i,
+                None => {
+                    self.live.push((open, Live::default()));
+                    self.live.len() - 1
+                }
+            };
+            let l = &mut self.live[i].1;
+            l.lines.clear();
+            l.started = Some(std::time::Instant::now());
+            let opened = wire.and_then(|w| {
+                let headers: Vec<http::Header> = w.headers.into_iter().map(|(name, value)| http::Header { name, value }).collect();
+                streams::open(&w.url, &headers)
+            });
+            match opened {
+                Ok(id) => l.id = Some(id),
+                Err(e) => l.lines.push(("error".into(), 0, e)),
+            }
+        }
+
+        /// Sends the Message tab's text on the open WebSocket.
+        fn ws_send(&mut self) {
+            let Some(open) = self.current() else { return };
+            let text = self.request(open).map(|(_, r)| r.body.clone()).unwrap_or_default();
+            if text.is_empty() {
+                self.notice = Some(("Type a message to send first.".into(), true));
+                return;
+            }
+            let Some((_, l)) = self.live.iter_mut().find(|(o, l)| *o == open && l.id.is_some()) else {
+                self.notice = Some(("Connect first, then send.".into(), true));
+                return;
+            };
+            let at = l.ms();
+            match streams::send(l.id.unwrap_or_default(), &text) {
+                Ok(()) => l.lines.push(("sent".into(), at, text)),
+                Err(e) => l.lines.push(("error".into(), at, e)),
+            }
+        }
+
+        /// What the open connections brought since the last look: waits a moment on the first, for the next to come.
+        // ponytail: one read about every 300 ms; a message shows up to that late.
+        fn poll(&mut self) {
+            let mut wait = 300;
+            for (_, l) in &mut self.live {
+                let Some(id) = l.id else { continue };
+                for m in streams::take(id, wait) {
+                    let done = matches!(m.kind.as_str(), "close" | "error");
+                    l.lines.push((m.kind, m.at, m.text));
+                    if done {
+                        streams::close(id);
+                        l.id = None;
+                    }
+                }
+                wait = 0;
+                let over = l.lines.len().saturating_sub(LINES_MAX);
+                l.lines.drain(..over);
+            }
         }
 
         fn send(&mut self) {
@@ -1483,6 +1719,38 @@ mod glue {
                 for t in r.tests.iter().filter(|t| !t.passed) {
                     main.push(Node::text(format!("\u{2717} {} \u{b7} {}: {}", r.name, t.name, t.message), TextStyle::Error));
                 }
+            }
+        }
+
+        /// A GraphQL request's Schema tab: fetch it, then its root fields to start a query from.
+        fn schema_rows(&self, left: &mut Vec<Node>, url: &str) {
+            let got = self.schemas.get(url.trim());
+            let label = if got.is_some() { "Fetch again" } else { "Fetch schema" };
+            let button = Node::Button { id: "schema-fetch".into(), label: label.into(), primary: got.is_none() };
+            let note = match got {
+                None => "Asks the server for its schema, with this request's headers and auth.".to_owned(),
+                Some(Ok(s)) => format!("{} types. A click on a field puts a query for it in the Query tab.", s.types.len()),
+                Some(Err(_)) => String::new(),
+            };
+            left.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., ..Style::default() }, vec![button, Node::text(note, TextStyle::Muted)], None, ""));
+            match got {
+                Some(Err(e)) => left.push(Node::text(e.clone(), TextStyle::Error)),
+                Some(Ok(s)) => {
+                    let rows = s
+                        .roots
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(op, root)| Some((op, root.as_deref()?)))
+                        .flat_map(|(op, root)| {
+                            s.fields(root).iter().map(move |f| {
+                                let args = f.args.iter().map(|(n, t)| format!("{n}: {t}")).collect::<Vec<_>>().join(", ");
+                                Row { id: format!("{op}:{}", f.name), cells: vec![f.name.clone(), args, f.ty.clone(), ["Query", "Mutation", "Subscription"][op].into()], status: None }
+                            })
+                        })
+                        .collect();
+                    left.push(Node::Table { id: "schema-fields".into(), columns: ["Field", "Arguments", "Returns", "Operation"].map(String::from).to_vec(), rows, selected: None, search: Some("Find a field".into()), checked: None, copy: false });
+                }
+                None => {}
             }
         }
 
@@ -1785,7 +2053,7 @@ mod glue {
                 _ => main.push(Node::Empty {
                     title: if self.collections.is_empty() { "Send your first request".into() } else { "No request open".into() },
                     text: if self.collections.is_empty() {
-                        "Make a new HTTP or GraphQL request, or import a collection exported from Postman (format v2.1 or v2.0).".into()
+                        "Make a new HTTP or GraphQL request, or import a collection from Postman, Insomnia, Bruno or an OpenAPI description.".into()
                     } else {
                         "Pick a request in the list, or make a new one.".into()
                     },
@@ -1794,6 +2062,10 @@ mod glue {
             // A run goes on whichever tab is open: each request asks for the next once drawn.
             if self.run.as_ref().is_some_and(|r| r.running) {
                 main.push(Node::Steps { steps: Vec::new(), next: Some("run-next".into()) });
+            }
+            // Open connections are read again as soon as the page is drawn.
+            if self.live.iter().any(|(_, l)| l.id.is_some()) {
+                main.push(Node::Steps { steps: Vec::new(), next: Some("stream-poll".into()) });
             }
             if let Some((c, r)) = coded {
                 let page = main.drain(start..).collect();
@@ -1939,17 +2211,25 @@ mod glue {
             let generated = model::DYNAMIC.iter().map(|(k, v)| Pair { key: (*k).into(), value: format!("{v}, new on each send"), on: true, secret: None }).collect();
             main.push(Node::Variables { values: generated, scope: "Generated".into(), change: None });
             // The address bar: method, url, Send. The tab names the request; Rename edits it.
-            let method = if r.kind == Kind::Graphql {
-                Node::text("POST", TextStyle::Mono)
-            } else {
-                Node::Select { id: "method".into(), label: String::new(), options: model::METHODS.map(String::from).to_vec(), selected: Some(r.method.clone()) }
+            let method = match r.kind {
+                Kind::Graphql => Node::text("POST", TextStyle::Mono),
+                Kind::Websocket => Node::text("WS", TextStyle::Mono),
+                Kind::Sse => Node::text("SSE", TextStyle::Mono),
+                Kind::Http => Node::Select { id: "method".into(), label: String::new(), options: model::METHODS.map(String::from).to_vec(), selected: Some(r.method.clone()) },
+            };
+            let conn = self.current().and_then(|o| self.live.iter().find(|(l, _)| *l == o)).map(|(_, l)| l);
+            let connected = conn.is_some_and(|l| l.id.is_some());
+            let (placeholder, submit) = match r.kind {
+                Kind::Websocket => ("wss://echo.example.com", if connected { "Disconnect" } else { "Connect" }),
+                Kind::Sse => ("https://api.example.com/events", if connected { "Disconnect" } else { "Connect" }),
+                _ => ("https://api.example.com/users", "Send"),
             };
             main.push(Node::row(vec![
                 method,
                 Node::Form {
                     id: "send".into(),
-                    fields: vec![Field { placeholder: "https://api.example.com/users".into(), ..field("url", "", &r.url) }],
-                    submit: "Send".into(),
+                    fields: vec![Field { placeholder: placeholder.into(), ..field("url", "", &r.url) }],
+                    submit: submit.into(),
                     inline: true,
                     change: Some("url".into()),
                 },
@@ -1958,7 +2238,8 @@ mod glue {
             let params = r.params();
             let tab = if request_tabs(r.kind).contains(&self.tab) { self.tab } else { request_tabs(r.kind)[0] };
             let tabs = request_tabs(r.kind)
-                .map(|id| Tab {
+                .iter()
+                .map(|&id| Tab {
                     id: id.into(),
                     label: match id {
                         "params" => count("Params", params.iter().filter(|p| p.on).count()),
@@ -1970,10 +2251,12 @@ mod glue {
                         "scripts" if !r.pre_script.trim().is_empty() || !r.post_script.trim().is_empty() => "Scripts \u{2022}".into(),
                         "scripts" => "Scripts".into(),
                         "query" => "Query".into(),
+                        "schema" => "Schema".into(),
+                        "message" => "Message".into(),
                         _ => "Variables".into(),
                     },
                 })
-                .to_vec();
+                .collect();
             let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None }];
             match tab {
                 "auth" => {
@@ -2037,10 +2320,16 @@ mod glue {
                 "scripts" => script_editor(&mut left, self.script_phase, "", &r.pre_script, &r.post_script),
                 "query" => left.push(live("query", vec![Field { multiline: true, wrap: true, ..field("query", "", &r.query) }])),
                 "variables" => left.push(live("variables", vec![Field { multiline: true, wrap: true, ..field("variables", "Variables, as JSON", &r.variables) }])),
+                "schema" => self.schema_rows(&mut left, &r.url),
+                "message" => {
+                    left.push(live("ws-message", vec![Field { multiline: true, wrap: true, ..field("body", "", &r.body) }]));
+                    left.push(Node::row(vec![Node::Button { id: "ws-send".into(), label: "Send message".into(), primary: connected }]));
+                }
                 _ => left.push(pairs("params", &params, "Key")),
             }
             let savable = matches!(self.current(), Some(Open::Request(..)));
-            main.push(Node::Panes { left, right: self.answer_pane(answer, savable), below: self.below, movable: Some("response-place".into()) });
+            let right = if r.kind.streams() { stream_pane(r.kind, conn) } else { self.answer_pane(answer, savable) };
+            main.push(Node::Panes { left, right, below: self.below, movable: Some("response-place".into()) });
         }
 
         /// Code snippet: the request as it would go out, variables filled in, as code in a language to copy.
@@ -2091,7 +2380,7 @@ mod glue {
                         children: vec![
                             Node::Box { style: pill, children: vec![label_node(&format!("{} {}", a.status, model::reason(a.status)))], click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None },
                             // A saved example keeps no time.
-                            Node::Label { text: if savable { format!("{} ms \u{b7} {}", a.millis, model::size(a.body.len())) } else { model::size(a.body.len()) }, style: quiet, marks: vec![] },
+                            Node::Label { text: if savable { format!("{} ms \u{b7} {}", a.millis, model::size(a.raw.len().max(a.body.len() * usize::from(a.raw.is_empty())))) } else { model::size(a.body.len()) }, style: quiet, marks: vec![] },
                         ],
                         click: None,
                         value: String::new(),
@@ -2110,10 +2399,28 @@ mod glue {
                 let link = Style { padding_x: 6., padding_y: 2., radius: 4., text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() };
                 bx(link, vec![label_node("Save as example")], Some("save-example"), "")
             });
+            // The body to a file of the user's: text as it is, other bytes as they came.
+            let keep = match answer {
+                Some(Ok(a)) if !a.body.is_empty() || !a.raw.is_empty() => Some(if a.raw.is_empty() && a.body.len() <= PASSED {
+                    Node::Save { id: "save-response".into(), label: "Save response\u{2026}".into(), name: response_file(a), content: a.body.clone(), base64: false }
+                } else if !a.raw.is_empty() && a.raw.len() <= PASSED {
+                    Node::Save { id: "save-response".into(), label: "Save response\u{2026}".into(), name: response_file(a), content: model::base64(&a.raw), base64: true }
+                } else {
+                    Node::text(format!("Larger than {} to save from here.", model::size(PASSED)), TextStyle::Muted)
+                }),
+                _ => None,
+            };
             // Beside the status, clear of the pane's handle at the right.
-            let mut right = vec![Node::row(std::iter::once(Node::text("Response", TextStyle::Title)).chain([status]).chain(save).collect())];
+            let mut right = vec![Node::row(std::iter::once(Node::text("Response", TextStyle::Title)).chain([status]).chain(save).chain(keep).collect())];
             let Some(Ok(a)) = answer else { return right };
-            let mut tabs = vec![Tab { id: "body".into(), label: "Body".into() }, Tab { id: "headers".into(), label: format!("Headers ({})", a.headers.len()) }];
+            let kind = content_type(a);
+            let page = kind.contains("html");
+            let picture = kind.starts_with("image/");
+            let mut tabs = vec![Tab { id: "body".into(), label: "Body".into() }];
+            if page || picture {
+                tabs.push(Tab { id: "preview".into(), label: "Preview".into() });
+            }
+            tabs.push(Tab { id: "headers".into(), label: format!("Headers ({})", a.headers.len()) });
             let scripted = !a.tests.is_empty();
             if scripted {
                 let passed = a.tests.iter().filter(|t| t.passed).count();
@@ -2126,6 +2433,7 @@ mod glue {
             }
             let at = match self.answer_tab {
                 "tests" if !scripted => "body",
+                "preview" if !(page || picture) => "body",
                 "cookies" if site.is_none() => "body",
                 t => t,
             };
@@ -2141,9 +2449,26 @@ mod glue {
                 }
                 return right;
             }
+            if at == "preview" {
+                let bytes = if a.raw.is_empty() { a.body.as_bytes() } else { &a.raw };
+                if picture && bytes.len() > PASSED {
+                    right.push(Node::text(format!("The image is larger than {} to show here; Save response keeps it.", model::size(PASSED)), TextStyle::Muted));
+                } else if picture {
+                    right.push(Node::Image { data: model::base64(bytes), height: Some(480.) });
+                } else {
+                    right.push(Node::text("The page opens in your browser, with its styles, images and scripts from its own address.", TextStyle::Muted));
+                    right.push(Node::Open { label: "Open in browser".into(), name: "response.html".into(), content: with_base(&a.body, &a.url) });
+                }
+                return right;
+            }
             if at == "headers" {
                 let rows = a.headers.iter().enumerate().map(|(i, (n, v))| Row { id: i.to_string(), cells: vec![n.clone(), v.clone()], status: None }).collect();
                 right.push(Node::Table { id: "answer-headers".into(), columns: vec!["Header".into(), "Value".into()], rows, selected: None, search: None, checked: None, copy: true });
+                return right;
+            }
+            if !a.raw.is_empty() {
+                let more = if page || picture { " See Preview, or" } else { "" };
+                right.push(Node::text(format!("{} of {}, not text.{more} Save response keeps it as it came.", model::size(a.raw.len()), if kind.is_empty() { "data" } else { kind.as_str() }), TextStyle::Muted));
                 return right;
             }
             if a.body.is_empty() {
@@ -2311,7 +2636,7 @@ mod glue {
         }
 
         fn event(&mut self, id: &str, value: &str) {
-            if !matches!(id, "drop" | "drop-request" | "run-next") {
+            if !matches!(id, "drop" | "drop-request" | "run-next" | "stream-poll") {
                 self.notice = None;
             }
             let form: serde_json::Value = serde_json::from_str(value).unwrap_or_default();
@@ -2414,6 +2739,8 @@ mod glue {
                     self.open(saved);
                 }
                 "new-graphql" => self.new_request(Kind::Graphql),
+                "new-ws" => self.new_request(Kind::Websocket),
+                "new-sse" => self.new_request(Kind::Sse),
                 "find" => self.find = value.to_owned(),
                 "find-clear" => self.find.clear(),
                 "example-url" => self.edit_example(|x| x.url = text("url")),
@@ -2426,6 +2753,22 @@ mod glue {
                 "example-body" => self.edit_example(|x| x.body = text("body")),
                 "example-status" => self.edit_example(|x| x.status = value.split(' ').next().and_then(|c| c.parse().ok()).unwrap_or(x.status)),
                 "example-response-headers" => self.edit_example(|x| x.response_headers = rows()),
+                "schema-fetch" => {
+                    let Some(open) = self.current() else { return };
+                    let Some((c, r)) = self.request(open) else { return };
+                    let ask = Request { query: graphql::INTROSPECTION.into(), variables: "{}".into(), pre_script: String::new(), post_script: String::new(), ..r.clone() };
+                    let got = fetch(&c.resolved(self.env()), &ask, &self.jar).and_then(|a| graphql::parse(&a.body));
+                    self.schemas.insert(r.url.trim().to_owned(), got);
+                }
+                "schema-fields" => {
+                    let Some(open) = self.current() else { return };
+                    let (op, field) = value.split_once(':').unwrap_or_default();
+                    let Some(Ok(s)) = self.request(open).and_then(|(_, r)| self.schemas.get(r.url.trim())) else { return };
+                    let Some(q) = s.skeleton(op.parse().unwrap_or(0), field) else { return };
+                    self.edit(|r| r.query = if r.query.trim().is_empty() { q.clone() } else { format!("{}\n\n{q}", r.query.trim_end()) });
+                    self.tab = "query";
+                }
+                "save-response" => self.notice = Some((format!("Saved {value}."), false)),
                 "save-example" => {
                     let Some(Open::Request(ci, ri)) = self.current() else { return };
                     let Some(Some(Ok(a))) = self.active.map(|i| &self.tabs[i].1) else { return };
@@ -2514,7 +2857,20 @@ mod glue {
                 "url" => self.edit(|r| r.url = text("url").trim().to_owned()),
                 "send" => {
                     self.edit(|r| r.url = text("url").trim().to_owned());
-                    self.send();
+                    if self.current().and_then(|o| self.request(o)).is_some_and(|(_, r)| r.kind.streams()) {
+                        self.connect();
+                    } else {
+                        self.send();
+                    }
+                }
+                "ws-message" => self.edit(|r| r.body = text("body")),
+                "ws-send" => self.ws_send(),
+                "stream-poll" => self.poll(),
+                "stream-clear" => {
+                    let open = self.current();
+                    if let Some((_, l)) = self.live.iter_mut().find(|(o, _)| Some(*o) == open) {
+                        l.lines.clear();
+                    }
                 }
                 "params" => self.edit(|r| r.set_params(rows())),
                 "headers" => self.edit(|r| r.headers = rows()),
@@ -2576,8 +2932,8 @@ mod glue {
                 "verify-tls" => self.edit(|r| r.settings.verify_tls = value == "On"),
                 "query" => self.edit(|r| r.query = text("query")),
                 "variables" => self.edit(|r| r.variables = text("variables")),
-                "tab" => self.tab = ["params", "body", "headers", "auth", "scripts", "query", "variables", "settings"].into_iter().find(|t| *t == value).unwrap_or("params"),
-                "answer" => self.answer_tab = ["headers", "tests", "cookies"].into_iter().find(|t| *t == value).unwrap_or("body"),
+                "tab" => self.tab = ["params", "body", "headers", "auth", "scripts", "query", "variables", "schema", "settings", "message"].into_iter().find(|t| *t == value).unwrap_or("params"),
+                "answer" => self.answer_tab = ["headers", "tests", "cookies", "preview"].into_iter().find(|t| *t == value).unwrap_or("body"),
                 "script-phase" => self.script_phase = if value == "Post-response" { "post" } else { "pre" },
                 "pre-script" => self.edit(|r| r.pre_script = text("script")),
                 "post-script" => self.edit(|r| r.post_script = text("script")),
