@@ -9,6 +9,7 @@ pub mod curl;
 pub mod disk;
 pub mod export;
 pub mod graphql;
+pub mod grpc;
 pub mod import;
 pub mod model;
 pub mod postman;
@@ -19,14 +20,14 @@ pub mod snippet;
 mod glue {
     use std::cell::RefCell;
 
-    use portix_extension::guest::portix::extension::{files, folders, host, http, secrets, storage, streams};
+    use portix_extension::guest::portix::extension::{files, folders, grpc as rpc, host, http, secrets, storage, streams};
     use portix_extension::guest::{Guest, export_extension};
     use portix_extension::ui::{Direction, Field, Hover, Key, Node, Pair, Pick, Place, Row, Status, Style, Tab, TextSize, TextStyle, Token, TreeItem};
 
     use crate::model::{self, Auth, BodyMode, Collection, Environment, Folder, Kind, Kv, OAuth2, Request};
     use std::collections::HashMap;
 
-    use crate::{auth, cookies, curl, disk, export, graphql, import, postman, script, snippet};
+    use crate::{auth, cookies, curl, disk, export, graphql, grpc, import, postman, script, snippet};
 
     /// The folder of each collection, in the order shown; a `cN.json` from before folders is moved into one.
     const KEY: &str = "collections";
@@ -66,6 +67,8 @@ mod glue {
         raw: Vec<u8>,
         /// What the post-response scripts recorded.
         tests: Vec<script::Test>,
+        /// gRPC's grpc-status, shown in place of the HTTP status.
+        grpc: Option<u32>,
     }
 
     /// What an open tab shows.
@@ -210,6 +213,8 @@ mod glue {
         run: Option<Run>,
         /// GraphQL schemas fetched this session, by the address asked.
         schemas: HashMap<String, Result<graphql::Schema, String>>,
+        /// gRPC schemas this session, by where they came from.
+        pools: HashMap<String, Result<prost_reflect::DescriptorPool, String>>,
         /// WebSockets and event streams, by the tab they belong to.
         live: Vec<(Open, Live)>,
         /// The + menu's Request shows its kinds.
@@ -542,6 +547,7 @@ mod glue {
                     kind("new-graphql", "graphql", "GQL", Token::Amber, "GraphQL"),
                     kind("new-ws", "cable", "WS", Token::Accent, "WebSocket"),
                     kind("new-sse", "rss_feed", "SSE", Token::Amber, "Event stream"),
+                    kind("new-grpc", "hub", "gRPC", Token::Accent, "gRPC"),
                 ]);
             }
             items.extend([item("new-collection", "folder", "Collection", None), item("env-add", "layers", "Environment", None)]);
@@ -598,6 +604,7 @@ mod glue {
             closing: Vec::new(),
             run: None,
             schemas: HashMap::new(),
+            pools: HashMap::new(),
             live: Vec::new(),
             requesting: false,
             folded: [false; 3],
@@ -686,7 +693,7 @@ mod glue {
     }
 
     /// The Settings tab: each setting with what it does, as Postman lists them.
-    fn settings_rows(s: &model::Settings) -> Vec<Node> {
+    fn settings_rows(s: &model::Settings, grpc: bool) -> Vec<Node> {
         let item = |title: &str, about: &str, control: Node| {
             let text = bx(Style { grow: true, gap: 2., ..Style::default() }, vec![Node::Label { text: title.into(), style: Style { text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] }, quiet(about)], None, "");
             let control = bx(Style { width: Some(260.), ..Style::default() }, vec![control], None, "");
@@ -695,12 +702,22 @@ mod glue {
         let on_off = |id: &str, on: bool| Node::Choice { id: id.into(), options: vec!["On".into(), "Off".into()], selected: Some(if on { "On" } else { "Off" }.into()) };
         let input = |id: &str, value: String| one_field(id, id, &value);
         let timeout = if s.timeout_ms == 0 { String::new() } else { s.timeout_ms.to_string() };
+        let about = if grpc {
+            "Milliseconds the server has for the call, at most 600000. A stream ends there with the messages it sent. Empty waits as long as it takes; Cancel stops it."
+        } else {
+            "Milliseconds to wait for the whole answer, at most 600000. Empty waits as long as it takes; Cancel stops it."
+        };
         let mut out = vec![
-            item("Request timeout", "Milliseconds to wait for the whole answer, at most 600000. Empty waits as long as it takes; Cancel stops it.", input("timeout", timeout)),
+            item("Request timeout", about, input("timeout", timeout)),
             item("Follow redirects", "Off shows a 3xx answer as it is, with its Location and cookies.", on_off("follow-redirects", s.follow_redirects)),
             item("Verify SSL certificates", "Off accepts any certificate, for a server with its own.", on_off("verify-tls", s.verify_tls)),
             item("Proxy", "An http:// or https:// proxy for this request, as http://proxy.example.com:8080. Empty sends direct.", input("proxy", s.proxy.clone())),
         ];
+        if grpc {
+            // A gRPC call has no redirects, and Portix dials it direct.
+            out.drain(1..2);
+            out.pop();
+        }
         if !s.verify_tls {
             out.push(Node::text("Certificates are not checked: anyone between you and the server can read and change this request and its answer.", TextStyle::Error));
         }
@@ -767,12 +784,21 @@ mod glue {
         Node::Form { id: id.into(), fields, submit: String::new(), inline: false, change: Some(id.into()) }
     }
 
+    /// Where a gRPC request's schema comes from: its .proto text, or its server.
+    fn pool_key(r: &Request) -> String {
+        match &r.proto {
+            Some(p) => format!("proto\n{p}"),
+            None => format!("reflect\n{}", r.url.trim()),
+        }
+    }
+
     /// The short tag and its tone shown before a request's name.
     fn tag(r: &Request) -> (&'static str, Option<Status>) {
         match r.kind {
             Kind::Graphql => return ("GQL", None),
             Kind::Websocket => return ("WS", None),
             Kind::Sse => return ("SSE", None),
+            Kind::Grpc => return ("gRPC", None),
             Kind::Http => {}
         }
         match r.method.as_str() {
@@ -793,6 +819,7 @@ mod glue {
             Kind::Graphql => &["query", "variables", "schema", "headers", "auth", "scripts", "settings"],
             Kind::Websocket => &["message", "params", "headers", "auth"],
             Kind::Sse => &["params", "headers", "auth"],
+            Kind::Grpc => &["message", "headers", "auth", "definition", "settings"],
         }
     }
 
@@ -803,6 +830,59 @@ mod glue {
         main.push(Node::Choice { id: "script-phase".into(), options, selected: Some(if post_picked { "Post-response" } else { "Pre-request" }.into()) });
         let (id, text) = if post_picked { ("post-script", post) } else { ("pre-script", pre) };
         main.push(live(&format!("{prefix}{id}"), vec![Field { multiline: true, wrap: true, code: true, ..field("script", "", text) }]));
+    }
+
+    /// The address, metadata and settings of a gRPC call of `r`, its variables and auth filled in.
+    fn grpc_call(c: &Collection, r: &Request, method: &str, messages: Vec<Vec<u8>>, body: bool) -> Result<rpc::Answer, String> {
+        let r = if body { r.clone() } else { Request { body: String::new(), ..r.clone() } };
+        let w = r.wire(c).inspect_err(|e| host::error(e))?;
+        let metadata = w.headers.into_iter().filter(|(n, _)| !n.eq_ignore_ascii_case("content-type")).map(|(n, v)| http::Header { name: n.to_ascii_lowercase(), value: v }).collect();
+        rpc::call(&rpc::Request { url: grpc::address(&w.url), method: method.into(), metadata, messages, timeout_ms: r.settings.timeout_ms, verify_tls: r.settings.verify_tls })
+    }
+
+    /// A schema asked of `r`'s server by reflection: its services, then the files that define them.
+    fn reflect(c: &Collection, r: &Request) -> Result<prost_reflect::DescriptorPool, String> {
+        // Reflection is quick: no waiting for ever on a server that does not answer.
+        let r = Request { settings: model::Settings { timeout_ms: if r.settings.timeout_ms == 0 { 15_000 } else { r.settings.timeout_ms }, ..r.settings.clone() }, ..r.clone() };
+        let ask = |messages: Vec<Vec<u8>>| {
+            for path in grpc::REFLECTION {
+                let a = grpc_call(c, &r, path, messages.clone(), false)?;
+                match a.status {
+                    0 => return Ok(a.messages),
+                    12 => continue,
+                    code => return Err(format!("Reflection failed: {code} {}{}", grpc::code(code), if a.message.is_empty() { String::new() } else { format!(", {}", a.message) })),
+                }
+            }
+            Err("The server has no reflection. Import its .proto file in the Definition tab instead.".to_owned())
+        };
+        let (services, _) = grpc::told(&ask(vec![grpc::ask_services()])?)?;
+        let services: Vec<String> = services.into_iter().filter(|s| !s.starts_with("grpc.reflection.")).collect();
+        if services.is_empty() {
+            return Err("The server lists no services.".into());
+        }
+        let (_, files) = grpc::told(&ask(grpc::ask_files(&services))?)?;
+        grpc::pool(files)
+    }
+
+    /// `r` called by gRPC, its message from JSON, and the answer shown as JSON.
+    fn grpc_send(c: &Collection, r: &Request, pool: &prost_reflect::DescriptorPool) -> Result<Answer, String> {
+        let m = grpc::method(pool, &r.rpc)?;
+        let w = r.wire(c)?;
+        let messages = grpc::encode(&m, &w.body)?;
+        let url = grpc::address(&w.url);
+        let line = format!("gRPC {url}/{}", r.rpc);
+        let a = grpc_call(c, r, &format!("/{}", r.rpc), messages, true).inspect_err(|e| host::error(&format!("{line} \u{b7} {e}")))?;
+        let said = format!("{line} \u{b7} {} {} \u{b7} {} ms", a.status, grpc::code(a.status), a.millis);
+        if a.status == 0 { host::log(&said) } else { host::error(&said) }
+        let decoded = grpc::decode(&m, &a.messages);
+        let body = match (&decoded, a.messages.is_empty()) {
+            (_, true) if !a.message.is_empty() => a.message.clone(),
+            (Ok(json), false) => json.clone(),
+            (Err(e), false) => e.clone(),
+            _ => String::new(),
+        };
+        let headers = a.headers.into_iter().chain(a.trailers).map(|h| (h.name, h.value)).collect();
+        Ok(Answer { url: format!("{url}/{}", r.rpc), status: 200, millis: a.millis, headers, body, grpc: Some(a.status), ..Answer::default() })
     }
 
     /// The answer to `r`, sent as it is with `c`'s variables. The console
@@ -1377,7 +1457,11 @@ mod glue {
         fn new_request_in(&mut self, kind: Kind, ci: usize, folder: Vec<String>) {
             let c = &mut self.collections[ci].1;
             let name = format!("Request {}", c.requests.len() + 1);
-            let mut r = if kind == Kind::Graphql { Request::new_graphql(&name) } else { Request { kind, ..Request::new(&name) } };
+            let mut r = match kind {
+                Kind::Graphql => Request::new_graphql(&name),
+                Kind::Grpc => Request { kind, body_mode: BodyMode::Json, body: "{}".into(), ..Request::new(&name) },
+                _ => Request { kind, ..Request::new(&name) },
+            };
             r.folder = folder;
             c.requests.push(r);
             let ri = c.requests.len() - 1;
@@ -1624,10 +1708,49 @@ mod glue {
             }
         }
 
+        /// The gRPC schema of the request `open` shows, kept for the session; `again` asks anew.
+        fn pool(&mut self, open: Open, again: bool) -> Result<prost_reflect::DescriptorPool, String> {
+            let (c, r) = self.request(open).ok_or("The request is gone.")?;
+            let key = pool_key(r);
+            if let Some(Ok(p)) = self.pools.get(&key).filter(|_| !again) {
+                return Ok(p.clone());
+            }
+            let got = match &r.proto {
+                Some(text) if text.trim().is_empty() => Err("Import or paste a .proto file in the Definition tab.".into()),
+                Some(text) => grpc::compile(text),
+                None => reflect(&c.resolved(self.env()), r),
+            };
+            // A new schema may not have the method chosen: the first one it has.
+            if let Ok(p) = &got {
+                let methods = grpc::methods(p);
+                if methods.is_empty() {
+                    self.pools.insert(key, Err("The schema has no services.".into()));
+                    return Err("The schema has no services.".into());
+                }
+                if self.request(open).is_some_and(|(_, r)| !methods.contains(&r.rpc)) {
+                    self.edit(|r| r.rpc = methods[0].clone());
+                }
+            }
+            self.pools.insert(key, got.clone());
+            got
+        }
+
         /// Sends the request `open` shows, with its scripts, and keeps it in the history; none when it is not a request.
         fn send_one(&mut self, open: Open) -> Option<Result<Answer, String>> {
             if let Err(e) = self.token(open, false) {
                 return Some(Err(e));
+            }
+            if self.request(open)?.1.kind == Kind::Grpc {
+                let answer = self.pool(open, false).and_then(|pool| {
+                    let (c, r) = self.request(open).ok_or("The request is gone.")?;
+                    grpc_send(&c.resolved(self.env()), r, &pool)
+                });
+                let (_, r) = self.request(open)?;
+                let request = Request { examples: Vec::new(), folder: Vec::new(), ..r.clone() };
+                self.history.insert(0, model::Sent { at: now(), request, status: answer.as_ref().ok().and_then(|a| a.grpc).map(|c| c as u16) });
+                self.history.truncate(HISTORY_MAX);
+                self.save_kept();
+                return Some(answer);
             }
             let (c, r) = self.request(open)?;
             let r = r.clone();
@@ -2008,13 +2131,19 @@ mod glue {
                 let mut groups: Vec<TreeItem> = Vec::new();
                 for (i, s) in self.history.iter().enumerate().filter(|(_, s)| has(&s.request.url) || has(&s.request.name)) {
                     let (tag, tone) = tag(&s.request);
-                    let label = if s.request.url.trim().is_empty() { s.request.name.clone() } else { model::short(&s.request.url) };
+                    let label = match &s.request {
+                        // gRPC by its service and method: the address is the same for all of them.
+                        r if r.kind == Kind::Grpc && !r.rpc.is_empty() => r.rpc.rsplit('.').next().unwrap_or_default().to_owned(),
+                        r if r.url.trim().is_empty() => r.name.clone(),
+                        r => model::short(&r.url),
+                    };
                     let when = ago(now().saturating_sub(s.at));
                     if groups.last().is_none_or(|g| g.label != when) {
                         groups.push(TreeItem { id: format!("g{}", groups.len()), label: when.into(), open: true, opens: true, folds: true, menu: vec!["Clear history".into()], ..Default::default() });
                     }
                     // The answer's status at the line's end, coloured as the response pane colours it.
                     let (badge, badge_tone) = match s.status {
+                        Some(code) if s.request.kind == Kind::Grpc => (grpc::code(code.into()).into(), Some(if code == 0 { Status::Ok } else { Status::Error })),
                         Some(code) => (code.to_string(), Some(match code {
                             200..=299 => Status::Ok,
                             300..=399 => Status::Neutral,
@@ -2099,7 +2228,8 @@ mod glue {
                     let (c, r) = self.request(open).unwrap_or_else(|| unreachable!());
                     let answer = self.active.and_then(|i| self.tabs[i].1.as_ref());
                     self.request_page(&mut main, c, r, answer);
-                    coded = Some((c, r));
+                    // ponytail: no snippet for gRPC; a grpcurl line would be the one to add.
+                    coded = (r.kind != Kind::Grpc).then_some((c, r));
                 }
                 _ => main.push(Node::Empty {
                     title: if self.collections.is_empty() { "Send your first request".into() } else { "No request open".into() },
@@ -2283,6 +2413,7 @@ mod glue {
                 Kind::Graphql => Node::text("POST", TextStyle::Mono),
                 Kind::Websocket => Node::text("WS", TextStyle::Mono),
                 Kind::Sse => Node::text("SSE", TextStyle::Mono),
+                Kind::Grpc => Node::text("gRPC", TextStyle::Mono),
                 Kind::Http => Node::Select { id: "method".into(), label: String::new(), options: model::METHODS.map(String::from).to_vec(), selected: Some(r.method.clone()) },
             };
             let conn = self.current().and_then(|o| self.live.iter().find(|(l, _)| *l == o)).map(|(_, l)| l);
@@ -2290,6 +2421,7 @@ mod glue {
             let (placeholder, submit) = match r.kind {
                 Kind::Websocket => ("wss://echo.example.com", if connected { "Disconnect" } else { "Connect" }),
                 Kind::Sse => ("https://api.example.com/events", if connected { "Disconnect" } else { "Connect" }),
+                Kind::Grpc => ("grpc://localhost:50051", "Send"),
                 _ => ("https://api.example.com/users", "Send"),
             };
             main.push(Node::row(vec![
@@ -2302,6 +2434,30 @@ mod glue {
                     change: Some("url".into()),
                 },
             ]));
+            // gRPC's method, from the schema, under the address.
+            let pool = (r.kind == Kind::Grpc).then(|| self.pools.get(&pool_key(r))).flatten();
+            if r.kind == Kind::Grpc {
+                let loaded = matches!(pool, Some(Ok(_)));
+                let mut options = match pool {
+                    Some(Ok(p)) => grpc::methods(p),
+                    _ => Vec::new(),
+                };
+                if !r.rpc.is_empty() && !options.contains(&r.rpc) {
+                    options.insert(0, r.rpc.clone());
+                }
+                let mut line = Vec::new();
+                if !options.is_empty() {
+                    line.push(Node::Select { id: "rpc".into(), label: "Method".into(), options, selected: (!r.rpc.is_empty()).then(|| r.rpc.clone()) });
+                }
+                line.push(Node::Button { id: "grpc-load".into(), label: if loaded { "Reload methods" } else { "Load methods" }.into(), primary: !loaded && r.rpc.is_empty() });
+                if loaded && !r.rpc.is_empty() {
+                    line.push(Node::Button { id: "grpc-example".into(), label: "Use example message".into(), primary: false });
+                }
+                main.push(Node::row(line));
+                if let Some(Err(e)) = pool {
+                    main.push(Node::text(e.clone(), TextStyle::Error));
+                }
+            }
             let count = |label: &str, n: usize| if n == 0 { label.to_owned() } else { format!("{label} ({n})") };
             let params = r.params();
             let tab = if request_tabs(r.kind).contains(&self.tab) { self.tab } else { request_tabs(r.kind)[0] };
@@ -2312,6 +2468,8 @@ mod glue {
                     label: match id {
                         "params" => count("Params", params.iter().filter(|p| p.on).count()),
                         "body" => "Body".into(),
+                        "headers" if r.kind == Kind::Grpc => count("Metadata", r.headers.iter().filter(|h| h.on).count()),
+                        "definition" => "Definition".into(),
                         "headers" => count("Headers", r.headers.iter().filter(|h| h.on).count()),
                         "auth" => "Auth".into(),
                         "settings" if !r.settings.plain() => "Settings \u{2022}".into(),
@@ -2384,11 +2542,31 @@ mod glue {
                         _ => left.push(live("body", vec![Field { multiline: true, wrap: true, ..field("body", "", &r.body) }])),
                     }
                 }
-                "settings" => left.extend(settings_rows(&r.settings)),
+                "settings" => left.extend(settings_rows(&r.settings, r.kind == Kind::Grpc)),
                 "scripts" => script_editor(&mut left, self.script_phase, "", &r.pre_script, &r.post_script),
                 "query" => left.push(live("query", vec![Field { multiline: true, wrap: true, ..field("query", "", &r.query) }])),
                 "variables" => left.push(live("variables", vec![Field { multiline: true, wrap: true, ..field("variables", "Variables, as JSON", &r.variables) }])),
                 "schema" => self.schema_rows(&mut left, &r.url),
+                "message" if r.kind == Kind::Grpc => {
+                    left.push(live("ws-message", vec![Field { multiline: true, wrap: true, code: true, ..field("body", "", &r.body) }]));
+                    if let Some(Ok(p)) = pool.filter(|_| !r.rpc.is_empty()) {
+                        if grpc::method(p, &r.rpc).is_ok_and(|m| m.is_client_streaming()) {
+                            left.push(quiet("This method takes a stream: a JSON array sends each item as a message, in turn."));
+                        }
+                    }
+                }
+                "definition" => {
+                    let options = vec!["Server reflection".to_owned(), ".proto file".to_owned()];
+                    left.push(Node::Choice { id: "grpc-source".into(), options, selected: Some(if r.proto.is_some() { ".proto file" } else { "Server reflection" }.into()) });
+                    match &r.proto {
+                        None => left.push(quiet("Asks the server for its methods, with this request's metadata and auth. The server must have reflection on.")),
+                        Some(text) => {
+                            let import = Node::File { id: "proto-file".into(), label: "Import .proto file".into(), read: true, directory: false };
+                            left.push(Node::row(vec![import, quiet("One file. It may import Google's well-known types (google/protobuf/...); paste anything else it imports into it.")]));
+                            left.push(live("proto", vec![Field { multiline: true, wrap: true, code: true, ..field("proto", "", text) }]));
+                        }
+                    }
+                }
                 "message" => {
                     left.push(live("ws-message", vec![Field { multiline: true, wrap: true, ..field("body", "", &r.body) }]));
                     left.push(Node::row(vec![Node::Button { id: "ws-send".into(), label: "Send message".into(), primary: connected }]));
@@ -2439,14 +2617,22 @@ mod glue {
             let status = match answer {
                 // The status in a pill coloured by its class, the time and size quieter beside it.
                 Some(Ok(a)) => {
-                    let tone = tone(a.status);
+                    let tone = match a.grpc {
+                        Some(0) => Token::Accent,
+                        Some(_) => Token::Danger,
+                        None => tone(a.status),
+                    };
+                    let said = match a.grpc {
+                        Some(code) => format!("{code} {}", grpc::code(code)),
+                        None => format!("{} {}", a.status, model::reason(a.status)),
+                    };
                     let pill = Style { padding_x: 6., padding_y: 1., radius: 4., background: Some(tone), text_color: Some(Token::Bg), text_size: Some(TextSize::Sm), bold: true, ..Style::default() };
                     let quiet = Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() };
                     let row = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., ..Style::default() };
                     Node::Box {
                         style: row,
                         children: vec![
-                            Node::Box { style: pill, children: vec![label_node(&format!("{} {}", a.status, model::reason(a.status)))], click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None },
+                            Node::Box { style: pill, children: vec![label_node(&said)], click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None },
                             // A saved example keeps no time.
                             Node::Label { text: if savable { format!("{} ms \u{b7} {}", a.millis, model::size(a.raw.len().max(a.body.len() * usize::from(a.raw.is_empty())))) } else { model::size(a.body.len()) }, style: quiet, marks: vec![] },
                         ],
@@ -2463,7 +2649,7 @@ mod glue {
                 None => Node::text("Press Send to see the response here.", TextStyle::Muted),
             };
             // A response that came back can be kept with its request, as Postman's Save as example does.
-            let save = (savable && matches!(answer, Some(Ok(_)))).then(|| {
+            let save = (savable && matches!(answer, Some(Ok(a)) if a.grpc.is_none())).then(|| {
                 let link = Style { padding_x: 6., padding_y: 2., radius: 4., text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() };
                 bx(link, vec![label_node("Save as example")], Some("save-example"), "")
             });
@@ -2495,7 +2681,7 @@ mod glue {
                 tabs.push(Tab { id: "tests".into(), label: format!("Tests ({passed}/{})", a.tests.len()) });
             }
             // The jar's cookies for the site the answer came from.
-            let site = cookies::parts(&a.url).map(|_| cookies::for_host(&self.jar, &a.url));
+            let site = cookies::parts(&a.url).filter(|_| a.grpc.is_none()).map(|_| cookies::for_host(&self.jar, &a.url));
             if let Some(kept) = &site {
                 tabs.push(Tab { id: "cookies".into(), label: format!("Cookies ({})", kept.len()) });
             }
@@ -2813,6 +2999,7 @@ mod glue {
                 "new-graphql" => self.new_request(Kind::Graphql),
                 "new-ws" => self.new_request(Kind::Websocket),
                 "new-sse" => self.new_request(Kind::Sse),
+                "new-grpc" => self.new_request(Kind::Grpc),
                 "find" => self.find = value.to_owned(),
                 "find-clear" => self.find.clear(),
                 "example-url" => self.edit_example(|x| x.url = text("url")),
@@ -2970,6 +3157,27 @@ mod glue {
                     }
                 }
                 "ws-message" => self.edit(|r| r.body = text("body")),
+                "rpc" => self.edit(|r| r.rpc = value.to_owned()),
+                "grpc-load" => {
+                    if let Some(open) = self.current() {
+                        let _ = self.pool(open, true);
+                    }
+                }
+                "grpc-example" => {
+                    let Some(open) = self.current() else { return };
+                    let rpc = self.request(open).map(|(_, r)| r.rpc.clone()).unwrap_or_default();
+                    if let Ok(m) = self.pool(open, false).and_then(|p| grpc::method(&p, &rpc)) {
+                        self.edit(|r| r.body = grpc::example(&m));
+                    }
+                }
+                "grpc-source" => self.edit(|r| r.proto = (value == ".proto file").then(|| r.proto.take().unwrap_or_default())),
+                "proto-file" => {
+                    self.edit(|r| r.proto = Some(value.to_owned()));
+                    if let Some(open) = self.current() {
+                        let _ = self.pool(open, true);
+                    }
+                }
+                "proto" => self.edit(|r| r.proto = Some(text("proto"))),
                 "ws-send" => self.ws_send(),
                 "stream-poll" => self.poll(),
                 "stream-clear" => {
@@ -3038,7 +3246,7 @@ mod glue {
                 "verify-tls" => self.edit(|r| r.settings.verify_tls = value == "On"),
                 "query" => self.edit(|r| r.query = text("query")),
                 "variables" => self.edit(|r| r.variables = text("variables")),
-                "tab" => self.tab = ["params", "body", "headers", "auth", "scripts", "query", "variables", "schema", "settings", "message"].into_iter().find(|t| *t == value).unwrap_or("params"),
+                "tab" => self.tab = ["params", "body", "headers", "auth", "scripts", "query", "variables", "schema", "settings", "message", "definition"].into_iter().find(|t| *t == value).unwrap_or("params"),
                 "answer" => self.answer_tab = ["headers", "tests", "cookies", "preview"].into_iter().find(|t| *t == value).unwrap_or("body"),
                 "script-phase" => self.script_phase = if value == "Post-response" { "post" } else { "pre" },
                 "pre-script" => self.edit(|r| r.pre_script = text("script")),

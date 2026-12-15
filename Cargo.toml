@@ -24,6 +24,10 @@ hmac = "0.12"
 base64 = "0.22"
 # Already under boa_engine; for {{$guid}} and {{$randomInt}}.
 getrandom = "0.2"
+# gRPC: messages as JSON, by a schema from server reflection or a .proto file.
+prost = "0.13"
+prost-reflect = { version = "0.14", features = ["serde"] }
+protox = "0.7"
 
 [profile.release]
 opt-level = "s"
