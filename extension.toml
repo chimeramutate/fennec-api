@@ -11,6 +11,7 @@ repository = "https://github.com/chimeramutate/fennec-api"
 [views.requests]
 label = "Portix API Client"
 icon = "icons/api.svg"
+compact = true
 
 # Keeps your collections on this computer, readable by you only.
 [[capabilities]]

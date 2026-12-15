@@ -825,9 +825,33 @@ pub fn short(url: &str) -> String {
     }
 }
 
+/// How many closed tabs are kept to reopen.
+pub const CLOSED: usize = 10;
+
+/// Puts `item` first in `list`, drops an equal one, and keeps `CLOSED` at most.
+pub fn remember<T: PartialEq>(list: &mut Vec<T>, item: T) {
+    list.retain(|x| *x != item);
+    list.insert(0, item);
+    list.truncate(CLOSED);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_tabs_come_most_recent_first_without_repeats_and_capped() {
+        let mut l = Vec::new();
+        for i in [1, 2, 3, 2] {
+            remember(&mut l, i);
+        }
+        assert_eq!(l, [2, 3, 1]);
+        for i in 10..30 {
+            remember(&mut l, i);
+        }
+        assert_eq!(l.len(), CLOSED);
+        assert_eq!(l[0], 29);
+    }
 
     #[test]
     fn a_secret_value_stays_out_of_the_file_and_keeps_its_mark_through_a_script() {
