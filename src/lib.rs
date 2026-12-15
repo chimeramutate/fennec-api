@@ -167,6 +167,8 @@ mod glue {
         missing: Vec<String>,
         /// The open tabs, each with the last answer of its request.
         tabs: Vec<(Open, Option<Result<Answer, String>>)>,
+        /// Tabs closed this session with their labels, most recent first, to reopen.
+        closed: Vec<(Open, String)>,
         active: Option<usize>,
         /// The request's tab: params, body, headers, auth, scripts, query or variables.
         tab: &'static str,
@@ -268,6 +270,26 @@ mod glue {
             tip: Some(tip.into()),
             keys: vec![],
             pick,
+        }
+    }
+
+    /// A quiet text action that shows its hover on pointing at it.
+    fn link(label: &str, id: &str) -> Node {
+        let style = Style { padding_x: 6., padding_y: 2., radius: 4., text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() };
+        bx(style, vec![label_node(label)], Some(id), "")
+    }
+
+    /// A small icon button by the tabs, lit while what it shows is showing.
+    fn tool(icon: &str, id: &str, tip: &str, on: bool) -> Node {
+        Node::Box {
+            style: Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Center), width: Some(28.), height: Some(28.), radius: 4., background: on.then_some(Token::Selected), hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() },
+            children: vec![Node::Icon { name: icon.into(), color: Some(if on { Token::Text } else { Token::Muted }), size: Some(16.) }],
+            click: Some(id.into()),
+            value: String::new(),
+            copy: None,
+            tip: Some(tip.into()),
+            keys: vec![],
+            pick: None,
         }
     }
 
@@ -491,16 +513,7 @@ mod glue {
                 pick: None,
             }
         };
-        Node::Box {
-            style: Style { gap: 2., padding_x: 4., padding_y: 4., width: Some(150.), absolute: true, top: Some(32.), left: Some(0.), float: true, background: Some(Token::SurfaceCard), border: Some(Token::Border), radius: 6., ..Style::default() },
-            children: model::RAW.iter().map(|r| item(r.1)).collect(),
-            click: None,
-            value: String::new(),
-            copy: None,
-            tip: None,
-            keys: vec![],
-            pick: None,
-        }
+        bx(Style { gap: 2., padding_x: 4., padding_y: 4., width: Some(150.), absolute: true, top: Some(32.), left: Some(0.), float: true, background: Some(Token::SurfaceCard), border: Some(Token::Border), radius: 6., ..Style::default() }, model::RAW.iter().map(|r| item(r.1)).collect(), None, "")
     }
 
     /// A sidebar section's heading, like Postman's: a caret and its name in
@@ -578,6 +591,7 @@ mod glue {
             below: false,
             collections: Vec::new(),
             tabs: Vec::new(),
+            closed: Vec::new(),
             active: None,
             tab: "params",
             answer_tab: "body",
@@ -732,11 +746,10 @@ mod glue {
     fn stream_pane(kind: Kind, live: Option<&Live>) -> Vec<Node> {
         let connected = live.is_some_and(|l| l.id.is_some());
         let pill = Style { padding_x: 6., padding_y: 1., radius: 4., background: Some(if connected { Token::Accent } else { Token::SurfaceCard }), text_color: Some(if connected { Token::Bg } else { Token::Muted }), text_size: Some(TextSize::Sm), bold: true, ..Style::default() };
-        let clear = Style { padding_x: 6., padding_y: 2., radius: 4., text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() };
         let lines = live.map_or(&[][..], |l| &l.lines[..]);
         let mut head = vec![bx(pill, vec![label_node(if connected { "Connected" } else { "Not connected" })], None, "")];
         if !lines.is_empty() {
-            head.push(bx(clear, vec![label_node("Clear")], Some("stream-clear"), ""));
+            head.push(link("Clear", "stream-clear"));
         }
         let head = bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., ..Style::default() }, head, None, "");
         if lines.is_empty() {
@@ -1336,6 +1349,7 @@ mod glue {
 
         /// Opens `open` in a tab, or goes to the tab already showing it.
         fn open(&mut self, open: Open) {
+            self.closed.retain(|(o, _)| *o != open);
             let i = match self.tabs.iter().position(|(o, _)| *o == open) {
                 Some(i) => i,
                 None => {
@@ -1353,11 +1367,33 @@ mod glue {
             }
         }
 
+        /// What a tab shows as its title; empty when what it showed is gone.
+        fn tab_label(&self, o: Open) -> String {
+            match (&o, self.request(o)) {
+                // A draft changed since it was made shows a dot, as Postman does.
+                (Open::Draft(_), Some((_, r))) if *r != Request::new(&r.name) => format!("{}  {}  \u{2022}", tag(r).0, r.name),
+                (_, Some((_, r))) => format!("{}  {}", tag(r).0, r.name),
+                (Open::Settings(ci), _) => self.collections.get(*ci).map_or(String::new(), |(_, c)| c.name.clone()),
+                (Open::Example(ci, ri, ei), _) => self.example(*ci, *ri, *ei).map_or(String::new(), |(r, x)| format!("{}  {}", tag(r).0, x.name)),
+                (Open::Folder(ci, fi), _) => self.collections.get(*ci).and_then(|(_, c)| c.folders.get(*fi)).and_then(|f| f.path.last()).cloned().unwrap_or_default(),
+                (Open::Environment(i), _) => self.environments.get(*i).map_or(String::new(), |e| e.name.clone()),
+                (Open::Runner, _) => "Runner".into(),
+                _ => String::new(),
+            }
+        }
+
         fn close(&mut self, i: usize) {
             if i >= self.tabs.len() {
                 return;
             }
+            let label = self.tab_label(self.tabs[i].0);
+            // A new request never touched is not worth reopening.
+            let blank = matches!(self.tabs[i].0, Open::Draft(_)) && !self.unsaved(self.tabs[i].0);
             let (gone, _) = self.tabs.remove(i);
+            self.closed.retain(|(o, _)| *o != gone);
+            if !blank {
+                model::remember(&mut self.closed, (gone, label));
+            }
             self.live.retain(|(o, _)| *o != gone);
             self.active = match self.active {
                 _ if self.tabs.is_empty() => None,
@@ -1410,6 +1446,10 @@ mod glue {
             }
             self.live.retain(|(o, _)| !gone(*o));
             for (o, _) in &mut self.live {
+                *o = shift(*o);
+            }
+            self.closed.retain(|(o, _)| !gone(*o));
+            for (o, _) in &mut self.closed {
                 *o = shift(*o);
             }
             let kept = active.filter(|o| !gone(*o)).map(&shift);
@@ -2171,7 +2211,6 @@ mod glue {
             if let Some((text, error)) = &self.notice {
                 main.push(Node::text(text.clone(), if *error { TextStyle::Error } else { TextStyle::Muted }));
             }
-            let start = main.len();
             if !self.tabs.is_empty() {
                 let tabs = self
                     .tabs
@@ -2179,21 +2218,12 @@ mod glue {
                     .enumerate()
                     .map(|(i, (o, _))| Tab {
                         id: i.to_string(),
-                        label: match (o, self.request(*o)) {
-                            // A draft changed since it was made shows a dot, as Postman does.
-                            (Open::Draft(_), Some((_, r))) if *r != Request::new(&r.name) => format!("{}  {}  \u{2022}", tag(r).0, r.name),
-                            (_, Some((_, r))) => format!("{}  {}", tag(r).0, r.name),
-                            (Open::Settings(ci), _) => self.collections.get(*ci).map_or(String::new(), |(_, c)| c.name.clone()),
-                            (Open::Example(ci, ri, ei), _) => self.example(*ci, *ri, *ei).map_or(String::new(), |(r, x)| format!("{}  {}", tag(r).0, x.name)),
-                            (Open::Folder(ci, fi), _) => self.collections.get(*ci).and_then(|(_, c)| c.folders.get(*fi)).and_then(|f| f.path.last()).cloned().unwrap_or_default(),
-                            (Open::Environment(i), _) => self.environments.get(*i).map_or(String::new(), |e| e.name.clone()),
-                            (Open::Runner, _) => "Runner".into(),
-                            _ => String::new(),
-                        },
+                        label: self.tab_label(*o),
                     })
                     .collect();
+                let closed = self.closed.iter().enumerate().map(|(i, (_, label))| Tab { id: i.to_string(), label: label.clone() }).collect();
                 let menu = ["Close", "Close others", "Close to the right", "Close all", "Force close", "Force close all"].map(String::from).to_vec();
-                let tabs = Node::Tabs { id: "open".into(), tabs, selected: self.active.map(|i| i.to_string()), closable: true, add: Some("New HTTP request".into()), menu };
+                let tabs = Node::Tabs { id: "open".into(), tabs, selected: self.active.map(|i| i.to_string()), closable: true, add: Some("New HTTP request".into()), menu, find: true, closed };
                 // The environment at the tabs' right, as in Postman: it holds for every request.
                 let env = (!self.environments.is_empty()).then(|| {
                     let options = std::iter::once(NO_ENV.to_owned()).chain(self.environments.iter().map(|e| e.name.clone())).collect();
@@ -2202,7 +2232,7 @@ mod glue {
                 });
                 main.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., full_width: true, ..Style::default() }, std::iter::once(bx(Style { grow: true, ..Style::default() }, vec![tabs], None, "")).chain(env).collect(), None, ""));
             }
-            // A request's code snippet: a panel at the right of the tabs and the page, as in Postman.
+            // The request open, for its code snippet.
             let mut coded = None;
             match self.current() {
                 Some(Open::Settings(ci)) if ci < self.collections.len() => self.settings_page(&mut main, &self.collections[ci].1),
@@ -2228,8 +2258,7 @@ mod glue {
                     let (c, r) = self.request(open).unwrap_or_else(|| unreachable!());
                     let answer = self.active.and_then(|i| self.tabs[i].1.as_ref());
                     self.request_page(&mut main, c, r, answer);
-                    // ponytail: no snippet for gRPC; a grpcurl line would be the one to add.
-                    coded = (r.kind != Kind::Grpc).then_some((c, r));
+                    coded = Some((c, r));
                 }
                 _ => main.push(Node::Empty {
                     title: if self.collections.is_empty() { "Send your first request".into() } else { "No request open".into() },
@@ -2248,10 +2277,9 @@ mod glue {
             if self.live.iter().any(|(_, l)| l.id.is_some()) {
                 main.push(Node::Steps { steps: Vec::new(), next: Some("stream-poll".into()) });
             }
-            if let Some((c, r)) = coded {
-                let page = main.drain(start..).collect();
-                let side = if self.coding { self.code_panel(c, r) } else { vec![] };
-                main.push(Node::Aside { id: "snippet".into(), main: page, side, open: self.coding, toggle: Some("code-panel".into()), tip: Some("the code snippet".into()), icon: Some("code".into()) });
+            // The code snippet in a dialog, as Bruno's Generate code.
+            if let Some((c, r)) = coded.filter(|(_, r)| self.coding && r.kind != Kind::Grpc) {
+                main.push(Node::Dialog { id: "code-dialog".into(), title: "Generate code".into(), children: self.code_dialog(c, r), width: Some(880.) });
             }
             if let Some(ci) = self.dropping {
                 let name = self.collections.get(ci).map_or("", |(_, c)| c.name.as_str());
@@ -2433,7 +2461,11 @@ mod glue {
                     inline: true,
                     change: Some("url".into()),
                 },
-            ]));
+            ]
+            .into_iter()
+            // ponytail: no snippet for gRPC; a grpcurl line would be the one to add.
+            .chain((r.kind != Kind::Grpc).then(|| tool("code", "code-open", "Generate code", self.coding)))
+            .collect()));
             // gRPC's method, from the schema, under the address.
             let pool = (r.kind == Kind::Grpc).then(|| self.pools.get(&pool_key(r))).flatten();
             if r.kind == Kind::Grpc {
@@ -2449,9 +2481,9 @@ mod glue {
                 if !options.is_empty() {
                     line.push(Node::Select { id: "rpc".into(), label: "Method".into(), options, selected: (!r.rpc.is_empty()).then(|| r.rpc.clone()) });
                 }
-                line.push(Node::Button { id: "grpc-load".into(), label: if loaded { "Reload methods" } else { "Load methods" }.into(), primary: !loaded && r.rpc.is_empty() });
+                line.push(link(if loaded { "Reload methods" } else { "Load methods" }, "grpc-load"));
                 if loaded && !r.rpc.is_empty() {
-                    line.push(Node::Button { id: "grpc-example".into(), label: "Use example message".into(), primary: false });
+                    line.push(link("Use example message", "grpc-example"));
                 }
                 main.push(Node::row(line));
                 if let Some(Err(e)) = pool {
@@ -2483,7 +2515,7 @@ mod glue {
                     },
                 })
                 .collect();
-            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![] }];
+            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] }];
             match tab {
                 "auth" => {
                     left.push(Node::row(vec![Node::Select { id: "auth".into(), label: "Type".into(), options: model::AUTHS.map(String::from).to_vec(), selected: Some(r.auth.label().into()) }]));
@@ -2509,28 +2541,10 @@ mod glue {
                         // The menu hangs below the language, over the body.
                         let mut children = vec![lang_picker(raw.1)];
                         children.extend(self.picking_lang.then(|| lang_menu(raw.1)));
-                        line.push(Node::Box { style: Style::default(), children, click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None });
+                        line.push(bx(Style::default(), children, None, ""));
                     }
-                    let beautify = (r.body_mode == BodyMode::Json).then(|| Node::Box {
-                        style: Style { padding_x: 10., padding_y: 4., radius: 5., border: Some(Token::Border), text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), hover: Some(Hover { background: Some(Token::SurfaceCard), text_color: Some(Token::Text) }), ..Style::default() },
-                        children: vec![Node::Label { text: "Beautify".into(), style: Style::default(), marks: vec![] }],
-                        click: Some("beautify".into()),
-                        value: String::new(),
-                        copy: None,
-                        tip: Some("Lay the JSON out with indents".into()),
-                        keys: vec![],
-                        pick: None,
-                    });
-                    left.push(Node::Box {
-                        style: Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Between), full_width: true, wrap: true, ..Style::default() },
-                        children: std::iter::once(Node::Box { style: Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., ..Style::default() }, children: line, click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None }).chain(beautify).collect(),
-                        click: None,
-                        value: String::new(),
-                        copy: None,
-                        tip: None,
-                        keys: vec![],
-                        pick: None,
-                    });
+                    let beautify = (r.body_mode == BodyMode::Json).then(|| link("Beautify", "beautify"));
+                    left.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Between), full_width: true, wrap: true, ..Style::default() }, std::iter::once(bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., ..Style::default() }, line, None, "")).chain(beautify).collect(), None, ""));
                     match r.body_mode {
                         BodyMode::None => left.push(Node::text("This request has no body.", TextStyle::Muted)),
                         BodyMode::Form => left.push(pairs("form", &r.form, "Key")),
@@ -2579,7 +2593,7 @@ mod glue {
         }
 
         /// Code snippet: the request as it would go out, variables filled in, as code in a language to copy.
-        fn code_panel(&self, c: &Collection, r: &Request) -> Vec<Node> {
+        fn code_dialog(&self, c: &Collection, r: &Request) -> Vec<Node> {
             let method = if r.kind == Kind::Graphql { "POST".to_owned() } else { r.method.clone() };
             let c = c.resolved(self.env());
             let code = match r.wire(&c) {
@@ -2590,7 +2604,7 @@ mod glue {
                 Err(e) => e,
             };
             let copy = Node::Box {
-                style: Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Center), width: Some(36.), height: Some(36.), radius: 6., border: Some(Token::Border), hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() },
+                style: Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Center), width: Some(28.), height: Some(28.), radius: 4., hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() },
                 children: vec![Node::Icon { name: "copy".into(), color: Some(Token::Muted), size: Some(16.) }],
                 click: None,
                 value: String::new(),
@@ -2599,17 +2613,22 @@ mod glue {
                 keys: vec![],
                 pick: None,
             };
-            let options = snippet::LANGS.iter().map(|l| l.to_string()).collect();
-            // Labelled, so the row gives it room for "Swift - URLSession".
-            let head = Node::row(vec![Node::Select { id: "code-lang".into(), label: "Language".into(), options, selected: Some(self.code_lang.clone()) }, copy]);
-            // The code as it is, every line; the panel scrolls when it is long.
-            let text = Node::Label { text: code, style: Style { mono: true, text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] };
-            let shown = bx(Style { full_width: true, padding_x: 12., padding_y: 10., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceDark), ..Style::default() }, vec![text], None, "");
-            let note = Node::Label { text: "Variables are filled in from the collection and the environment in use, tokens included.".into(), style: Style { text_size: Some(TextSize::Xs), text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] };
-            let close = bx(Style { padding_x: 4., padding_y: 4., radius: 4., hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() }, vec![Node::Icon { name: "close".into(), color: Some(Token::Muted), size: Some(16.) }], Some("code-close"), "");
-            let title = Node::Label { text: "Code snippet".into(), style: Style { bold: true, ..Style::default() }, marks: vec![] };
-            let top = bx(Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Between), full_width: true, ..Style::default() }, vec![title, close], None, "");
-            vec![top, head, shown, note]
+            // The languages down the left, as in Bruno; the one picked is lit.
+            let langs = snippet::LANGS
+                .iter()
+                .map(|l| {
+                    let on = *l == self.code_lang;
+                    let style = Style { full_width: true, padding_x: 10., padding_y: 6., radius: 4., text_size: Some(TextSize::Sm), background: on.then_some(Token::Selected), text_color: Some(if on { Token::Text } else { Token::Muted }), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() };
+                    bx(style, vec![label_node(l)], Some("code-lang"), l)
+                })
+                .collect();
+            let list = bx(Style { width: Some(190.), gap: 2., ..Style::default() }, langs, None, "");
+            // In the code box the scripts use, line numbers and all; with no event, nothing typed is kept.
+            let shown = Node::Form { id: "code-view".into(), fields: vec![Field { multiline: true, wrap: true, code: true, ..field("code", &self.code_lang, &code) }], submit: String::new(), inline: false, change: None };
+            let note = Node::Label { text: "Variables are filled in from the collection and the environment in use, tokens included.".into(), style: Style { grow: true, text_size: Some(TextSize::Xs), text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] };
+            let head = bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., full_width: true, ..Style::default() }, vec![note, copy], None, "");
+            let code = bx(Style { grow: true, gap: 8., min_width: Some(0.), ..Style::default() }, vec![head, shown], None, "");
+            vec![bx(Style { direction: Direction::Row, gap: 16., full_width: true, ..Style::default() }, vec![list, code], None, "")]
         }
 
         /// The answer beside the request, as in Bruno.
@@ -2629,30 +2648,23 @@ mod glue {
                     let pill = Style { padding_x: 6., padding_y: 1., radius: 4., background: Some(tone), text_color: Some(Token::Bg), text_size: Some(TextSize::Sm), bold: true, ..Style::default() };
                     let quiet = Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() };
                     let row = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., ..Style::default() };
-                    Node::Box {
-                        style: row,
-                        children: vec![
-                            Node::Box { style: pill, children: vec![label_node(&said)], click: None, value: String::new(), copy: None, tip: None, keys: vec![], pick: None },
+                    bx(
+                        row,
+                        vec![
+                            bx(pill, vec![label_node(&said)], None, ""),
                             // A saved example keeps no time.
                             Node::Label { text: if savable { format!("{} ms \u{b7} {}", a.millis, model::size(a.raw.len().max(a.body.len() * usize::from(a.raw.is_empty())))) } else { model::size(a.body.len()) }, style: quiet, marks: vec![] },
                         ],
-                        click: None,
-                        value: String::new(),
-                        copy: None,
-                        tip: None,
-                        keys: vec![],
-                        pick: None,
-                    }
+                        None,
+                        "",
+                    )
                 }
                 // A message on its own line, where it can wrap.
                 Some(Err(e)) => return vec![Node::text("Response", TextStyle::Title), Node::text(e.clone(), if e == "Cancelled." { TextStyle::Muted } else { TextStyle::Error })],
                 None => Node::text("Press Send to see the response here.", TextStyle::Muted),
             };
             // A response that came back can be kept with its request, as Postman's Save as example does.
-            let save = (savable && matches!(answer, Some(Ok(a)) if a.grpc.is_none())).then(|| {
-                let link = Style { padding_x: 6., padding_y: 2., radius: 4., text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() };
-                bx(link, vec![label_node("Save as example")], Some("save-example"), "")
-            });
+            let save = (savable && matches!(answer, Some(Ok(a)) if a.grpc.is_none())).then(|| link("Save as example", "save-example"));
             // The body to a file of the user's: text as it is, other bytes as they came.
             let keep = match answer {
                 Some(Ok(a)) if !a.body.is_empty() || !a.raw.is_empty() => Some(if a.raw.is_empty() && a.body.len() <= PASSED {
@@ -2692,11 +2704,11 @@ mod glue {
                 t => t,
             };
             if let (Some(kept), "cookies") = (&site, at) {
-                right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![] });
+                right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] });
                 right.extend(self.cookie_rows(kept, &a.url));
                 return right;
             }
-            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![] });
+            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] });
             if at == "tests" {
                 for t in &a.tests {
                     right.push(if t.passed { Node::text(format!("\u{2713} {}", t.name), TextStyle::Body) } else { Node::text(format!("\u{00D7} {}: {}", t.name, t.message), TextStyle::Error) });
@@ -2805,7 +2817,7 @@ mod glue {
                 Tab { id: "headers".into(), label: count("Headers", on(&x.headers)) },
                 Tab { id: "body".into(), label: if x.body.is_empty() { "Body".into() } else { "Body \u{2022}".into() } },
             ];
-            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![] }];
+            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] }];
             left.push(match tab {
                 "headers" => pairs("example-headers", &x.headers, "Key"),
                 "body" => live("example-body", vec![Field { multiline: true, wrap: true, ..field("body", "", &x.body) }]),
@@ -2840,7 +2852,7 @@ mod glue {
             let mut right = vec![bx(head, vec![Node::text("Response", TextStyle::Title), bx(Style::default(), status, None, "")], None, "")];
             let at = if self.answer_tab == "headers" { "headers" } else { "body" };
             let tabs = vec![Tab { id: "body".into(), label: "Body".into() }, Tab { id: "headers".into(), label: count("Headers", on(&x.response_headers)) }];
-            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![] });
+            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] });
             right.push(if at == "headers" {
                 pairs("example-response-headers", &x.response_headers, "Key")
             } else {
@@ -2860,7 +2872,7 @@ mod glue {
         fn settings_page(&self, main: &mut Vec<Node>, c: &Collection) {
             let tab = |id: &str, label: &str| Tab { id: id.into(), label: label.into() };
             let tabs = vec![tab("overview", "Overview"), tab("auth", "Authorization"), tab("variables", "Variables"), tab("scripts", "Scripts")];
-            main.push(Node::Tabs { id: "collection-tab".into(), tabs, selected: Some(self.collection_tab.into()), closable: false, add: None, menu: vec![] });
+            main.push(Node::Tabs { id: "collection-tab".into(), tabs, selected: Some(self.collection_tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] });
             match self.collection_tab {
                 "auth" => {
                     main.push(Node::text("Requests whose auth is Inherit use this.", TextStyle::Muted));
@@ -3079,6 +3091,14 @@ mod glue {
                 "open" => {
                     if let Some(i) = value.parse::<usize>().ok().filter(|i| *i < self.tabs.len()) {
                         self.open(self.tabs[i].0);
+                    }
+                }
+                "open-reopen" => {
+                    if let Some(open) = value.parse::<usize>().ok().and_then(|i| self.closed.get(i)).map(|(o, _)| *o) {
+                        self.closed.retain(|(o, _)| *o != open);
+                        if !self.tab_label(open).is_empty() {
+                            self.open(open);
+                        }
                     }
                 }
                 "open-close" => {
@@ -3374,8 +3394,8 @@ mod glue {
                     self.notice = Some((format!("Exported to {value}."), false));
                 }
                 "share-cancel" => self.sharing = None,
-                "code-panel" => self.coding = value == "open",
-                "code-close" => self.coding = false,
+                "code-open" => self.coding = true,
+                "code-dialog" => self.coding = false,
                 "code-lang" if snippet::LANGS.contains(&value) => {
                     self.code_lang = value.into();
                     let _ = storage::set(LANG, value);
