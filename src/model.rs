@@ -368,9 +368,11 @@ pub enum Kind {
     Websocket,
     /// A GET whose answer is read as server-sent events.
     Sse,
+    /// Messages as JSON, by a schema from server reflection or a .proto file.
+    Grpc,
 }
 
-pub const KINDS: [&str; 4] = ["HTTP", "GraphQL", "WebSocket", "SSE"];
+pub const KINDS: [&str; 5] = ["HTTP", "GraphQL", "WebSocket", "SSE", "gRPC"];
 
 impl Kind {
     pub fn label(self) -> &'static str {
@@ -378,7 +380,7 @@ impl Kind {
     }
 
     pub fn from_label(label: &str) -> Kind {
-        [Kind::Http, Kind::Graphql, Kind::Websocket, Kind::Sse][KINDS.iter().position(|k| *k == label).unwrap_or(0)]
+        [Kind::Http, Kind::Graphql, Kind::Websocket, Kind::Sse, Kind::Grpc][KINDS.iter().position(|k| *k == label).unwrap_or(0)]
     }
 
     /// Opened with Connect, not sent with Send.
@@ -438,6 +440,12 @@ pub struct Request {
     /// Responses kept with it, as Postman's examples are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub examples: Vec<Example>,
+    /// gRPC's method, as package.Service/Method.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rpc: String,
+    /// gRPC's schema from the text of a .proto file; none asks the server by reflection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto: Option<String>,
 }
 
 /// A response saved with the request that got it.
@@ -482,6 +490,8 @@ impl Request {
             pre_script: String::new(),
             post_script: String::new(),
             examples: Vec::new(),
+            rpc: String::new(),
+            proto: None,
         }
     }
 
