@@ -519,10 +519,10 @@ mod glue {
     /// A sidebar section's heading, like Postman's: a caret and its name in
     /// capitals on a line that opens and closes it.
     fn section(id: &str, label: &str, open: bool) -> Node {
-        let style = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., padding_x: 6., padding_y: 8., radius: 4., hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() };
+        let style = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., padding_x: 6., padding_y: 6., radius: 4., hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() };
         // An icon, not a typed triangle: Linux's font has none, and a fallback's is the wrong size.
         let caret = Node::Icon { name: if open { "arrow_drop_down" } else { "arrow_right" }.into(), color: Some(Token::Muted), size: Some(16.) };
-        let name = Node::Label { text: label.to_uppercase(), style: Style { text_size: Some(TextSize::Sm), bold: true, ..Style::default() }, marks: vec![] };
+        let name = Node::Label { text: label.to_uppercase(), style: Style { text_size: Some(TextSize::Xs), bold: true, text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] };
         bx(style, vec![caret, name], Some(id), "")
     }
 
@@ -822,6 +822,18 @@ mod glue {
             "DELETE" => ("DEL", Some(Status::Error)),
             "HEAD" => ("HEAD", None),
             _ => ("OPT", None),
+        }
+    }
+
+    /// An HTTP method's own colour, as Postman and Bruno give each one.
+    fn method_color(method: &str) -> Token {
+        match method {
+            "GET" => Token::Accent,
+            "POST" => Token::Amber,
+            "PUT" => Token::Cyan,
+            "PATCH" => Token::Purple,
+            "DELETE" => Token::Danger,
+            _ => Token::Muted,
         }
     }
 
@@ -2121,7 +2133,7 @@ mod glue {
                                 })
                                 .collect();
                             let opens = !examples.is_empty();
-                            place(&mut children, ci, &r.folder, 0, TreeItem { id: format!("{ci}/{ri}"), label: r.name.clone(), tag: tag.into(), tone, children: examples, open: opens, opens, folds: opens, menu: ["Duplicate", "Copy", "Rename", "Delete"].map(String::from).to_vec(), drag: true, editing: self.renaming.as_deref() == Some(format!("{ci}/{ri}").as_str()), ..Default::default() }, &folder_menu);
+                            place(&mut children, ci, &r.folder, 0, TreeItem { id: format!("{ci}/{ri}"), label: r.name.clone(), tag: tag.into(), tone, tag_color: (r.kind == Kind::Http).then(|| method_color(&r.method)), children: examples, open: opens, opens, folds: opens, menu: ["Duplicate", "Copy", "Rename", "Delete"].map(String::from).to_vec(), drag: true, editing: self.renaming.as_deref() == Some(format!("{ci}/{ri}").as_str()), ..Default::default() }, &folder_menu);
                         }
                         sort(&mut children);
                         let id = format!("c{ci}");
@@ -2165,8 +2177,8 @@ mod glue {
             side.push(rule());
             side.push(section("side-history", "History", !self.folded[2]));
             if !self.folded[2] {
-                // Newest first, under how long ago they went: the path first, as it tells
-                // requests apart, then the host; a click opens a copy to send again.
+                // Newest first, under how long ago they went, by the request's title, as
+                // the collections show it; a click opens a copy to send again.
                 let menu = ["Delete", "Clear history"].map(String::from).to_vec();
                 let mut groups: Vec<TreeItem> = Vec::new();
                 for (i, s) in self.history.iter().enumerate().filter(|(_, s)| has(&s.request.url) || has(&s.request.name)) {
@@ -2174,7 +2186,7 @@ mod glue {
                     let label = match &s.request {
                         // gRPC by its service and method: the address is the same for all of them.
                         r if r.kind == Kind::Grpc && !r.rpc.is_empty() => r.rpc.rsplit('.').next().unwrap_or_default().to_owned(),
-                        r if r.url.trim().is_empty() => r.name.clone(),
+                        r if !r.name.trim().is_empty() => r.name.clone(),
                         r => model::short(&r.url),
                     };
                     let when = ago(now().saturating_sub(s.at));
@@ -2192,7 +2204,7 @@ mod glue {
                         })),
                         None => ("Failed".into(), Some(Status::Error)),
                     };
-                    let leaf = TreeItem { id: i.to_string(), label, tag: tag.into(), tone, menu: menu.clone(), badge, badge_tone, ..Default::default() };
+                    let leaf = TreeItem { id: i.to_string(), label, tag: tag.into(), tone, tag_color: (s.request.kind == Kind::Http).then(|| method_color(&s.request.method)), menu: menu.clone(), badge, badge_tone, ..Default::default() };
                     groups.last_mut().expect("pushed above").children.push(leaf);
                 }
                 if self.history.is_empty() {
@@ -2206,7 +2218,10 @@ mod glue {
             }
             side.push(rule());
             // Cmd+F over the sidebar goes to its filter; over the response, to the body's find bar.
-            let side = vec![keyed(bx(Style { full_width: true, ..Style::default() }, side, None, ""), "secondary-f", "find-focus")];
+            // The search stays at the top; the rest scrolls under it.
+            let head = side.remove(0);
+            let list = Node::Scroll { id: "side-list".into(), style: Style { grow: true, full_width: true, ..Style::default() }, children: side, lazy: false };
+            let side = vec![keyed(bx(Style { full_width: true, full_height: true, ..Style::default() }, vec![head, list], None, ""), "secondary-f", "find-focus")];
             let mut main = Vec::new();
             if let Some((text, error)) = &self.notice {
                 main.push(Node::text(text.clone(), if *error { TextStyle::Error } else { TextStyle::Muted }));
@@ -2228,7 +2243,7 @@ mod glue {
                 let env = (!self.environments.is_empty()).then(|| {
                     let options = std::iter::once(NO_ENV.to_owned()).chain(self.environments.iter().map(|e| e.name.clone())).collect();
                     let selected = if self.env().is_none() { NO_ENV.to_owned() } else { self.environment.clone() };
-                    Node::row(vec![Node::Select { id: "environment".into(), label: String::new(), options, selected: Some(selected) }])
+                    Node::row(vec![Node::Select { id: "environment".into(), label: String::new(), options, selected: Some(selected), colors: vec![], search: true }])
                 });
                 main.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., full_width: true, ..Style::default() }, std::iter::once(bx(Style { grow: true, ..Style::default() }, vec![tabs], None, "")).chain(env).collect(), None, ""));
             }
@@ -2442,7 +2457,7 @@ mod glue {
                 Kind::Websocket => Node::text("WS", TextStyle::Mono),
                 Kind::Sse => Node::text("SSE", TextStyle::Mono),
                 Kind::Grpc => Node::text("gRPC", TextStyle::Mono),
-                Kind::Http => Node::Select { id: "method".into(), label: String::new(), options: model::METHODS.map(String::from).to_vec(), selected: Some(r.method.clone()) },
+                Kind::Http => Node::Select { id: "method".into(), label: String::new(), options: model::METHODS.map(String::from).to_vec(), selected: Some(r.method.clone()), colors: model::METHODS.map(method_color).to_vec(), search: false },
             };
             let conn = self.current().and_then(|o| self.live.iter().find(|(l, _)| *l == o)).map(|(_, l)| l);
             let connected = conn.is_some_and(|l| l.id.is_some());
@@ -2479,7 +2494,7 @@ mod glue {
                 }
                 let mut line = Vec::new();
                 if !options.is_empty() {
-                    line.push(Node::Select { id: "rpc".into(), label: "Method".into(), options, selected: (!r.rpc.is_empty()).then(|| r.rpc.clone()) });
+                    line.push(Node::Select { id: "rpc".into(), label: "Method".into(), options, selected: (!r.rpc.is_empty()).then(|| r.rpc.clone()), colors: vec![], search: false });
                 }
                 line.push(link(if loaded { "Reload methods" } else { "Load methods" }, "grpc-load"));
                 if loaded && !r.rpc.is_empty() {
@@ -2518,7 +2533,7 @@ mod glue {
             let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] }];
             match tab {
                 "auth" => {
-                    left.push(Node::row(vec![Node::Select { id: "auth".into(), label: "Type".into(), options: model::AUTHS.map(String::from).to_vec(), selected: Some(r.auth.label().into()) }]));
+                    left.push(Node::row(vec![Node::Select { id: "auth".into(), label: "Type".into(), options: model::AUTHS.map(String::from).to_vec(), selected: Some(r.auth.label().into()), colors: vec![], search: false }]));
                     match &r.auth {
                         Auth::Inherit => left.push(Node::text(format!("Uses the auth of {}: {}.", c.name, c.auth.label().to_lowercase()), TextStyle::Muted)),
                         a => auth_fields(&mut left, "auth-edit", a),
@@ -2619,7 +2634,23 @@ mod glue {
                 .map(|l| {
                     let on = *l == self.code_lang;
                     let style = Style { full_width: true, padding_x: 10., padding_y: 6., radius: 4., text_size: Some(TextSize::Sm), background: on.then_some(Token::Selected), text_color: Some(if on { Token::Text } else { Token::Muted }), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() };
-                    bx(style, vec![label_node(l)], Some("code-lang"), l)
+                    // The language's logo, as the Files view shows its files.
+                    let logo = match *l {
+                        "cURL" => "console",
+                        "HTTP" => "http",
+                        "JavaScript - Fetch" => "javascript",
+                        "Node.js - Axios" => "nodejs",
+                        "Python - Requests" => "python",
+                        "Go - Native" => "go",
+                        "Java - OkHttp" => "java",
+                        "C# - HttpClient" => "csharp",
+                        "PHP - cURL" => "php",
+                        "Ruby - Net::HTTP" => "ruby",
+                        "Swift - URLSession" => "swift",
+                        _ => "rust",
+                    };
+                    let mark = Node::Icon { name: format!("file:{logo}"), color: None, size: Some(16.) };
+                    bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., ..style }, vec![mark, label_node(l)], Some("code-lang"), l)
                 })
                 .collect();
             let list = bx(Style { width: Some(190.), gap: 2., ..Style::default() }, langs, None, "");
@@ -2877,7 +2908,7 @@ mod glue {
                 "auth" => {
                     main.push(Node::text("Requests whose auth is Inherit use this.", TextStyle::Muted));
                     let auths = model::AUTHS[1..].iter().map(|a| a.to_string()).collect();
-                    main.push(Node::row(vec![Node::Select { id: "collection-auth".into(), label: "Type".into(), options: auths, selected: Some(c.auth.label().into()) }]));
+                    main.push(Node::row(vec![Node::Select { id: "collection-auth".into(), label: "Type".into(), options: auths, selected: Some(c.auth.label().into()), colors: vec![], search: false }]));
                     auth_fields(main, "collection-auth-edit", &c.auth);
                 }
                 "variables" => main.push(variable_pairs("collection-variables", &c.variables)),
@@ -3525,8 +3556,8 @@ mod glue {
                 let pre = id.trim_end_matches("-edit");
                 let password = o.grant == "password";
                 main.push(Node::row(vec![
-                    Node::Select { id: format!("{pre}-grant"), label: "Grant".into(), options: vec!["Client credentials".into(), "Password".into()], selected: Some(if password { "Password" } else { "Client credentials" }.into()) },
-                    Node::Select { id: format!("{pre}-client"), label: "Client sent".into(), options: vec!["As a Basic auth header".into(), "In the body".into()], selected: Some(if o.in_body { "In the body" } else { "As a Basic auth header" }.into()) },
+                    Node::Select { id: format!("{pre}-grant"), label: "Grant".into(), options: vec!["Client credentials".into(), "Password".into()], selected: Some(if password { "Password" } else { "Client credentials" }.into()), colors: vec![], search: false },
+                    Node::Select { id: format!("{pre}-client"), label: "Client sent".into(), options: vec!["As a Basic auth header".into(), "In the body".into()], selected: Some(if o.in_body { "In the body" } else { "As a Basic auth header" }.into()), colors: vec![], search: false },
                 ]));
                 let mut fields = vec![field("token_url", "Token URL", &o.token_url), field("client_id", "Client ID", &o.client_id), Field { secret: true, reveal: true, ..field("client_secret", "Client secret", &o.client_secret) }, field("scope", "Scope", &o.scope)];
                 if password {
