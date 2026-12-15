@@ -42,4 +42,4 @@ cargo build --release --target wasm32-wasip2
 cp target/wasm32-wasip2/release/portix_api_client.wasm extension.wasm
 ```
 
-Needs Portix 0.1.15 or later.
+Needs Portix 0.1.16 or later.
