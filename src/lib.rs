@@ -40,11 +40,15 @@ mod glue {
     const PLACE: &str = "response-place";
     /// The language Code snippet shows, kept between runs.
     const LANG: &str = "snippet-lang";
+    /// The tree's collections, folders and requests closed, by where they are rather than their place in the list.
+    const FOLDS: &str = "closed";
     /// The requests sent, newest first, and how many are kept.
     const HISTORY: &str = "history.json";
     const HISTORY_MAX: usize = 100;
     /// The cookie jar's private file.
     const JAR: &str = "cookies.json";
+    /// Changes to saved requests not saved yet, so quitting Portix does not lose them.
+    const UNSAVED: &str = "unsaved.json";
     /// The most of an answer's body shown; the rest is cut.
     const SHOWN: usize = 1 << 20;
     /// The most of a body put in the page to save or preview, in base64 a third more:
@@ -211,6 +215,12 @@ mod glue {
         dropping_env: Option<usize>,
         /// Tabs being closed with changes not saved, asked about one by one.
         closing: Vec<Open>,
+        /// Saved requests changed since they were saved, as Postman keeps them: Save or Cmd+S writes them.
+        work: Vec<(Open, Request)>,
+        /// What a copy button just copied, so it shows a check until the next click.
+        copied: Option<String>,
+        /// Requests going out while the page goes on: the tab, Portix's id for it, and what reads and keeps its answer.
+        sending: Vec<(Open, u32, Prepared, Request)>,
         /// The last run, going on or done.
         run: Option<Run>,
         /// GraphQL schemas fetched this session, by the address asked.
@@ -223,6 +233,8 @@ mod glue {
         requesting: bool,
         /// The sidebar's Collections, Environments and History sections that are closed.
         folded: [bool; 3],
+        /// The tree's branches closed, as `fold_key` names them; all others are open.
+        shut: std::collections::BTreeSet<String>,
         /// The requests sent, newest first.
         history: Vec<model::Sent>,
         /// Cookies the answers set, sent back with later requests.
@@ -616,12 +628,16 @@ mod glue {
             environment: String::new(),
             dropping_env: None,
             closing: Vec::new(),
+            work: Vec::new(),
+            copied: None,
+            sending: Vec::new(),
             run: None,
             schemas: HashMap::new(),
             pools: HashMap::new(),
             live: Vec::new(),
             requesting: false,
             folded: [false; 3],
+            shut: Default::default(),
             history: Vec::new(),
             jar: Vec::new(),
             find: String::new(),
@@ -709,9 +725,11 @@ mod glue {
     /// The Settings tab: each setting with what it does, as Postman lists them.
     fn settings_rows(s: &model::Settings, grpc: bool) -> Vec<Node> {
         let item = |title: &str, about: &str, control: Node| {
-            let text = bx(Style { grow: true, gap: 2., ..Style::default() }, vec![Node::Label { text: title.into(), style: Style { text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] }, quiet(about)], None, "");
-            let control = bx(Style { width: Some(260.), ..Style::default() }, vec![control], None, "");
-            bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 16., full_width: true, padding_y: 10., ..Style::default() }, vec![text, control], None, "")
+            // Too narrow for both side by side, the control goes under its text rather than squeezing it.
+            let text = bx(Style { grow: true, gap: 2., min_width: Some(200.), ..Style::default() }, vec![Node::Label { text: title.into(), style: Style { text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] }, quiet(about)], None, "");
+            // 240: the floor Portix gives a one-line field.
+            let control = bx(Style { width: Some(240.), ..Style::default() }, vec![control], None, "");
+            bx(Style { direction: Direction::Row, align: Some(Place::Center), wrap: true, gap: 16., full_width: true, padding_y: 10., ..Style::default() }, vec![text, control], None, "")
         };
         let on_off = |id: &str, on: bool| Node::Choice { id: id.into(), options: vec!["On".into(), "Off".into()], selected: Some(if on { "On" } else { "Off" }.into()) };
         let input = |id: &str, value: String| one_field(id, id, &value);
@@ -913,9 +931,29 @@ mod glue {
     /// The answer to `r`, sent as it is with `c`'s variables. The console
     /// gets a line for it, as Postman's does: the request as it went out and
     /// what came back, red when it failed or the status is 400 or more.
+    /// A request ready to go, with what its answer is read and logged with.
+    struct Prepared {
+        url: String,
+        line: String,
+        sent: String,
+        wire: http::Request,
+        settings: http::Settings,
+        payload: Option<http::Payload>,
+        auth: Auth,
+    }
+
     fn fetch(c: &Collection, r: &Request, jar: &[cookies::Cookie]) -> Result<Answer, String> {
+        let p = prepare(c, r, jar)?;
+        let got = http::send_bytes(&p.wire, &p.settings, p.payload.as_ref());
+        finish(&p, got)
+    }
+
+    fn prepare(c: &Collection, r: &Request, jar: &[cookies::Cookie]) -> Result<Prepared, String> {
         let method = if r.kind == Kind::Graphql { "POST".to_owned() } else { r.method.clone() };
         let model::Wire { url, mut headers, body, payload } = r.wire(c).inspect_err(|e| host::error(e))?;
+        if url.trim().is_empty() {
+            return Err("Enter a URL first.".into());
+        }
         // The jar's cookies for the site, unless the request names its own.
         if let Some(cookie) = cookies::header(jar, &url, now()).filter(|_| !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("cookie"))) {
             headers.push(("Cookie".into(), cookie));
@@ -931,13 +969,20 @@ mod glue {
         let line = format!("{method} {url}");
         let auth = r.auth_in(c);
         aws(&auth, &method, &url, &mut headers, payload.is_none().then_some(body.as_str()));
-        let mut wire = http::Request { method, url: url.clone(), headers: headers.into_iter().map(|(name, value)| http::Header { name, value }).collect(), body };
+        let wire = http::Request { method, url: url.clone(), headers: headers.into_iter().map(|(name, value)| http::Header { name, value }).collect(), body };
         let settings = settings_of(&r.settings);
         let payload = payload.map(|p| match p {
             model::Payload::Parts(parts) => http::Payload::Parts(parts.into_iter().map(|(name, value, file)| http::Part { name, value, file }).collect()),
             model::Payload::File(path) => http::Payload::File(path),
         });
-        let mut got = http::send_bytes(&wire, &settings, payload.as_ref());
+        Ok(Prepared { url, line, sent, wire, settings, payload, auth })
+    }
+
+    /// The answer `got` read for the request `p`, and logged.
+    fn finish(p: &Prepared, mut got: Result<http::ResponseBytes, String>) -> Result<Answer, String> {
+        let Prepared { url, line, sent, settings, payload, auth, .. } = p;
+        let shown = |hs: &[(String, String)]| hs.iter().map(|(n, v)| format!("\n  {n}: {v}")).collect::<String>();
+        let mut wire = p.wire.clone();
         // Digest answers the server's challenge, so it takes a 401 first.
         if let (Auth::Digest { username, password }, Ok(a)) = (&auth, &got) {
             let challenge = a.headers.iter().find(|h| a.status == 401 && h.name.eq_ignore_ascii_case("www-authenticate")).map(|h| h.value.clone());
@@ -946,7 +991,7 @@ mod glue {
             let _ = getrandom::getrandom(&mut nonce);
             if let Some(header) = challenge.and_then(|ch| auth::digest(&ch, &wire.method, path, username, password, &auth::hex(&nonce))) {
                 wire.headers.push(http::Header { name: "Authorization".into(), value: header });
-                got = http::send_bytes(&wire, &settings, payload.as_ref());
+                got = http::send_bytes(&wire, settings, payload.as_ref());
             }
         }
         let answer = got.map(|a| {
@@ -955,7 +1000,7 @@ mod glue {
                 Ok(text) => (text, Vec::new()),
                 Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), e.into_bytes()),
             };
-            Answer { url, status: a.status, millis: a.millis, headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(), body, raw, ..Answer::default() }
+            Answer { url: url.clone(), status: a.status, millis: a.millis, headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(), body, raw, ..Answer::default() }
         });
         match &answer {
             Ok(a) => {
@@ -1190,6 +1235,7 @@ mod glue {
         fn load(&mut self) {
             self.loaded = true;
             self.below = storage::get(PLACE).as_deref() == Some("below");
+            self.shut = serde_json::from_str(&storage::get(FOLDS).unwrap_or_default()).unwrap_or_default();
             self.code_lang = storage::get(LANG).filter(|l| snippet::LANGS.contains(&l.as_str())).unwrap_or_else(|| snippet::LANGS[0].into());
             self.environments = files::read(ENVS).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
             self.environment = storage::get(ENV).unwrap_or_default();
@@ -1226,6 +1272,14 @@ mod glue {
             }
             for e in &mut self.environments {
                 fill_secrets(&format!("e/{}", e.name), &mut e.variables);
+            }
+            // Changes not saved last time, onto the request they were made to if it is still there.
+            let kept: Vec<(String, usize, String, Request)> = serde_json::from_str(&json(UNSAVED)).unwrap_or_default();
+            for (dir, ri, name, w) in kept {
+                let ci = self.collections.iter().position(|(d, c)| *d == dir && c.requests.get(ri).is_some_and(|r| r.name == name));
+                if let Some(ci) = ci {
+                    self.work.push((Open::Request(ci, ri), w));
+                }
             }
             self.kept = self.secret_vars();
             if moved {
@@ -1351,6 +1405,9 @@ mod glue {
         }
 
         fn request(&self, open: Open) -> Option<(&Collection, &Request)> {
+            if let (Open::Request(ci, _), Some((_, w))) = (open, self.work.iter().find(|(o, _)| *o == open)) {
+                return Some((&self.collections.get(ci)?.1, w));
+            }
             let (c, ri) = match open {
                 Open::Request(ci, ri) => (&self.collections.get(ci)?.1, ri),
                 Open::Draft(i) => (&self.drafts, i),
@@ -1384,6 +1441,7 @@ mod glue {
             match (&o, self.request(o)) {
                 // A draft changed since it was made shows a dot, as Postman does.
                 (Open::Draft(_), Some((_, r))) if *r != Request::new(&r.name) => format!("{}  {}  \u{2022}", tag(r).0, r.name),
+                (Open::Request(..), Some((_, r))) if self.unsaved(o) => format!("{}  {}  \u{2022}", tag(r).0, r.name),
                 (_, Some((_, r))) => format!("{}  {}", tag(r).0, r.name),
                 (Open::Settings(ci), _) => self.collections.get(*ci).map_or(String::new(), |(_, c)| c.name.clone()),
                 (Open::Example(ci, ri, ei), _) => self.example(*ci, *ri, *ei).map_or(String::new(), |(r, x)| format!("{}  {}", tag(r).0, x.name)),
@@ -1402,6 +1460,13 @@ mod glue {
             // A new request never touched is not worth reopening.
             let blank = matches!(self.tabs[i].0, Open::Draft(_)) && !self.unsaved(self.tabs[i].0);
             let (gone, _) = self.tabs.remove(i);
+            if let Some(at) = self.sending.iter().position(|(o, ..)| *o == gone) {
+                http::cancel(self.sending.remove(at).1);
+            }
+            if self.work.iter().any(|(o, _)| *o == gone) {
+                self.work.retain(|(o, _)| *o != gone);
+                self.keep_work();
+            }
             self.closed.retain(|(o, _)| *o != gone);
             if !blank {
                 model::remember(&mut self.closed, (gone, label));
@@ -1419,7 +1484,7 @@ mod glue {
 
         /// Whether `open` is a draft changed since it was made, so closing it loses something.
         fn unsaved(&self, open: Open) -> bool {
-            matches!(open, Open::Draft(_)) && self.request(open).is_some_and(|(_, r)| *r != Request::new(&r.name))
+            self.work.iter().any(|(o, _)| *o == open) || matches!(open, Open::Draft(_)) && self.request(open).is_some_and(|(_, r)| *r != Request::new(&r.name))
         }
 
         /// Closes the tab showing `open`, if one does.
@@ -1460,6 +1525,17 @@ mod glue {
             for (o, _) in &mut self.live {
                 *o = shift(*o);
             }
+            self.work.retain(|(o, _)| !gone(*o));
+            for (o, _) in &mut self.work {
+                *o = shift(*o);
+            }
+            self.sending.retain(|(o, id, ..)| !gone(*o) || {
+                http::cancel(*id);
+                false
+            });
+            for (o, ..) in &mut self.sending {
+                *o = shift(*o);
+            }
             self.closed.retain(|(o, _)| !gone(*o));
             for (o, _) in &mut self.closed {
                 *o = shift(*o);
@@ -1476,10 +1552,47 @@ mod glue {
                 }
                 return;
             }
-            let Some(Open::Request(ci, ri)) = self.current() else { return };
-            let Some(r) = self.collections.get_mut(ci).and_then(|(_, c)| c.requests.get_mut(ri)) else { return };
-            change(r);
-            self.save(ci);
+            let Some(open @ Open::Request(ci, ri)) = self.current() else { return };
+            let Some(stored) = self.collections.get(ci).and_then(|(_, c)| c.requests.get(ri)) else { return };
+            let at = self.work.iter().position(|(o, _)| *o == open);
+            let mut r = at.map_or_else(|| stored.clone(), |i| self.work[i].1.clone());
+            change(&mut r);
+            let same = r == *stored;
+            match at {
+                Some(i) if same => drop(self.work.remove(i)),
+                Some(i) => self.work[i].1 = r,
+                None if !same => self.work.push((open, r)),
+                None => {}
+            }
+            self.keep_work();
+        }
+
+        /// Writes the changes of saved request `open` to its collection.
+        fn commit(&mut self, open: Open) {
+            let Some(i) = self.work.iter().position(|(o, _)| *o == open) else { return };
+            let Open::Request(ci, ri) = open else { return };
+            let (_, w) = self.work.remove(i);
+            if let Some(r) = self.collections.get_mut(ci).and_then(|(_, c)| c.requests.get_mut(ri)) {
+                // Its name, folder and examples are the tree's: kept as they are now.
+                *r = Request { name: std::mem::take(&mut r.name), folder: std::mem::take(&mut r.folder), examples: std::mem::take(&mut r.examples), ..w };
+                self.save(ci);
+            }
+            self.keep_work();
+        }
+
+        /// Writes the changes not saved yet, each with where its request is, for the next start.
+        fn keep_work(&mut self) {
+            let kept: Vec<(&str, usize, &str, &Request)> = self
+                .work
+                .iter()
+                .filter_map(|(o, w)| match *o {
+                    Open::Request(ci, ri) => self.collections.get(ci).and_then(|(dir, c)| c.requests.get(ri).map(|r| (dir.as_str(), ri, r.name.as_str(), w))),
+                    _ => None,
+                })
+                .collect();
+            if let Err(e) = files::write(UNSAVED, &serde_json::to_string(&kept).unwrap_or_default()) {
+                self.notice = Some((format!("Could not keep the changes not saved: {e}"), true));
+            }
         }
 
         /// The collection of the open tab.
@@ -1587,6 +1700,32 @@ mod glue {
         }
 
         /// What a tree item's id names, if it still exists: `c<ci>`, `<ci>/<ri>` or `<ci>/f/<folder path>`.
+        /// A tree branch's name that stays when the list's order changes: its collection's folder, and its folder path or request.
+        fn fold_key(&self, id: &str) -> Option<String> {
+            let dir = |ci: usize| &self.collections[ci].0;
+            Some(match self.item(id)? {
+                Item::Collection(ci) => format!("{}", dir(ci)),
+                Item::Folder(ci, path) => format!("{}\u{1f}{}", dir(ci), path.join("/")),
+                Item::Request(ci, ri) => {
+                    let r = &self.collections[ci].1.requests[ri];
+                    format!("{}\u{1f}{}\u{1f}{}", dir(ci), r.folder.join("/"), r.name)
+                }
+                Item::Example(..) => return None,
+            })
+        }
+
+        /// Shuts the tree's branches the user closed.
+        fn shut_folds(&self, items: &mut [TreeItem]) {
+            for i in items {
+                if !i.children.is_empty() {
+                    if self.fold_key(&i.id).is_some_and(|k| self.shut.contains(&k)) {
+                        i.open = false;
+                    }
+                    self.shut_folds(&mut i.children);
+                }
+            }
+        }
+
         fn item(&self, id: &str) -> Option<Item> {
             let ci_ok = |ci: usize| ci < self.collections.len();
             if let Some(ci) = id.strip_prefix('c').and_then(|c| c.parse().ok()).filter(|ci| ci_ok(*ci)) {
@@ -1735,6 +1874,24 @@ mod glue {
         /// What the open connections brought since the last look: waits a moment on the first, for the next to come.
         // ponytail: one read about every 300 ms; a message shows up to that late.
         fn poll(&mut self) {
+            // Answers that came, each into its tab and the history.
+            let mut i = 0;
+            while i < self.sending.len() {
+                let wait = if i == 0 && !self.live.iter().any(|(_, l)| l.id.is_some()) { 100 } else { 0 };
+                let Some(got) = http::answer(self.sending[i].1, wait) else {
+                    i += 1;
+                    continue;
+                };
+                let (open, _, p, kept) = self.sending.remove(i);
+                let answer = finish(&p, got);
+                if let Ok(a) = &answer {
+                    cookies::take(&mut self.jar, &a.url, &a.headers, now());
+                }
+                self.history.insert(0, model::Sent { at: now(), request: kept, status: answer.as_ref().ok().map(|a| a.status) });
+                self.history.truncate(HISTORY_MAX);
+                self.save_kept();
+                self.answer_to(open, answer);
+            }
             let mut wait = 300;
             for (_, l) in &mut self.live {
                 let Some(id) = l.id else { continue };
@@ -1752,12 +1909,56 @@ mod glue {
             }
         }
 
+        /// The request as the history keeps it: the collection's auth and variables filled in, the
+        /// environment's left to the one in use when it is opened again.
+        fn kept(&self, c: &Collection, r: &Request) -> Request {
+            let mut k = r.clone();
+            if k.auth == Auth::Inherit {
+                k.auth = c.auth.clone();
+            }
+            let env = self.env().map(|e| e.variables.as_slice()).unwrap_or_default();
+            // A secret's value is not written into the history.
+            let own: Vec<Kv> = c.variables.iter().filter(|v| !v.secret && !env.iter().any(|e| e.on && e.key == v.key)).cloned().collect();
+            Request { examples: Vec::new(), folder: Vec::new(), pre_script: String::new(), post_script: String::new(), ..k.filled(&own) }
+        }
+
         fn send(&mut self) {
             let Some(open) = self.current() else { return };
-            let Some(answer) = self.send_one(open) else { return };
-            if let Some(i) = self.active {
-                self.tabs[i].1 = Some(answer);
+            if self.start_send(open) {
+                return;
             }
+            let Some(answer) = self.send_one(open) else { return };
+            self.answer_to(open, answer);
+        }
+
+        /// Shows `answer` in the tab of `open`, if it is still open.
+        fn answer_to(&mut self, open: Open, answer: Result<Answer, String>) {
+            if let Some((_, a)) = self.tabs.iter_mut().find(|(o, _)| *o == open) {
+                *a = Some(answer);
+            }
+        }
+
+        /// Sends an HTTP or GraphQL request without scripts while the page goes on; false for any
+        /// other, which `send_one` sends while the page waits.
+        // ponytail: scripts and gRPC still wait; their sends would need the script run split around it.
+        fn start_send(&mut self, open: Open) -> bool {
+            let Some((c, r)) = self.request(open) else { return false };
+            let scripted = c.scripts(r, false).into_iter().chain(c.scripts(r, true)).any(|s| !s.trim().is_empty());
+            if scripted || !matches!(r.kind, Kind::Http | Kind::Graphql) {
+                return false;
+            }
+            if let Err(e) = self.token(open, false) {
+                self.answer_to(open, Err(e));
+                return true;
+            }
+            let Some((c, r)) = self.request(open) else { return true };
+            let kept = self.kept(c, r);
+            let started = prepare(&c.resolved(self.env()), r, &self.jar).and_then(|p| http::start(&p.wire, &p.settings, p.payload.as_ref()).map(|id| (id, p)));
+            match started {
+                Ok((id, p)) => self.sending.push((open, id, p, kept)),
+                Err(e) => self.answer_to(open, Err(e)),
+            }
+            true
         }
 
         /// The gRPC schema of the request `open` shows, kept for the session; `again` asks anew.
@@ -1806,18 +2007,7 @@ mod glue {
             }
             let (c, r) = self.request(open)?;
             let r = r.clone();
-            // Kept as it went: the collection's auth and variables filled in, the
-            // environment's left to the one in use when it is opened again.
-            let kept = {
-                let mut k = r.clone();
-                if k.auth == Auth::Inherit {
-                    k.auth = c.auth.clone();
-                }
-                let env = self.env().map(|e| e.variables.as_slice()).unwrap_or_default();
-                // A secret's value is not written into the history.
-                let own: Vec<Kv> = c.variables.iter().filter(|v| !v.secret && !env.iter().any(|e| e.on && e.key == v.key)).cloned().collect();
-                Request { examples: Vec::new(), folder: Vec::new(), pre_script: String::new(), post_script: String::new(), ..k.filled(&own) }
-            };
+            let kept = self.kept(c, &r);
             // Without scripts, a request goes as it always has.
             let scripted = c.scripts(&r, false).into_iter().chain(c.scripts(&r, true)).any(|s| !s.trim().is_empty());
             let c = c.resolved(self.env());
@@ -2153,7 +2343,9 @@ mod glue {
                 }
                 let mut items = items;
                 iconed(&mut items);
-                side.push(Node::Tree { id: "tree".into(), items, selected });
+                let mut items = items;
+                self.shut_folds(&mut items);
+                side.push(Node::Tree { id: "tree".into(), items, selected, fold: Some("tree-fold".into()) });
             }
             side.push(rule());
             side.push(section("side-environments", "Environments", !self.folded[1]));
@@ -2213,7 +2405,7 @@ mod glue {
                     side.push(Node::text("Nothing sent matches.", TextStyle::Muted));
                 } else {
                     iconed(&mut groups);
-                    side.push(Node::Tree { id: "history".into(), items: groups, selected: None });
+                    side.push(Node::Tree { id: "history".into(), items: groups, selected: None, fold: None });
                 }
             }
             side.push(rule());
@@ -2288,8 +2480,8 @@ mod glue {
             if self.run.as_ref().is_some_and(|r| r.running) {
                 main.push(Node::Steps { steps: Vec::new(), next: Some("run-next".into()) });
             }
-            // Open connections are read again as soon as the page is drawn.
-            if self.live.iter().any(|(_, l)| l.id.is_some()) {
+            // Open connections, and requests going out, are read again as soon as the page is drawn.
+            if self.live.iter().any(|(_, l)| l.id.is_some()) || !self.sending.is_empty() {
                 main.push(Node::Steps { steps: Vec::new(), next: Some("stream-poll".into()) });
             }
             // The code snippet in a dialog, as Bruno's Generate code.
@@ -2344,10 +2536,9 @@ mod glue {
                     confirm: "Delete".into(),
                 });
             }
-            // Keys as in Postman: Cmd+Enter sends, Cmd+S asks where to save a draft, Cmd+T opens a new request.
+            // Keys as in Postman: Cmd+Enter sends, Cmd+S saves (asking where, for a draft), Cmd+T opens a new request.
             let request = self.current().is_some_and(|o| self.request(o).is_some());
-            let draft = matches!(self.current(), Some(Open::Draft(_)));
-            let keys: Vec<Key> = [("enter", "send", request), ("s", "save-ask", draft), ("t", "open-add", true)]
+            let keys: Vec<Key> = [("enter", "send", request), ("s", "save-ask", request), ("t", "open-add", true)]
                 .into_iter()
                 .filter(|(.., on)| *on && self.saving.is_none() && self.closing.is_empty())
                 .flat_map(|(k, event, _)| ["cmd", "ctrl"].map(|m| Key { keys: format!("{m}-{k}"), event: event.into() }))
@@ -2465,6 +2656,8 @@ mod glue {
                 Kind::Websocket => ("wss://echo.example.com", if connected { "Disconnect" } else { "Connect" }),
                 Kind::Sse => ("https://api.example.com/events", if connected { "Disconnect" } else { "Connect" }),
                 Kind::Grpc => ("grpc://localhost:50051", "Send"),
+                // While it goes, another Send starts a parallel request; the page stays usable.
+                _ if self.current().is_some_and(|o| self.sending.iter().any(|(s, ..)| *s == o)) => ("https://api.example.com/users", "Send again"),
                 _ => ("https://api.example.com/users", "Send"),
             };
             main.push(Node::row(vec![
@@ -2478,6 +2671,8 @@ mod glue {
                 },
             ]
             .into_iter()
+            // As Postman's; the tab's dot says when there is something to save.
+            .chain(std::iter::once(Node::Button { id: "save-ask".into(), label: "Save".into(), primary: false }))
             // ponytail: no snippet for gRPC; a grpcurl line would be the one to add.
             .chain((r.kind != Kind::Grpc).then(|| tool("code", "code-open", "Generate code", self.coding)))
             .collect()));
@@ -2551,7 +2746,8 @@ mod glue {
                         BodyMode::File => "binary",
                         _ => "raw",
                     };
-                    let mut line = vec![Node::Choice { id: "body-mode".into(), options, selected: Some(selected.into()) }];
+                    // In a column that may narrow, so the choices go onto a second line rather than off the edge.
+                    let mut line = vec![bx(Style { grow: true, min_width: Some(0.), ..Style::default() }, vec![Node::Choice { id: "body-mode".into(), options, selected: Some(selected.into()) }], None, "")];
                     if let Some(raw) = raw {
                         // The menu hangs below the language, over the body.
                         let mut children = vec![lang_picker(raw.1)];
@@ -2559,7 +2755,7 @@ mod glue {
                         line.push(bx(Style::default(), children, None, ""));
                     }
                     let beautify = (r.body_mode == BodyMode::Json).then(|| link("Beautify", "beautify"));
-                    left.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Between), full_width: true, wrap: true, ..Style::default() }, std::iter::once(bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., ..Style::default() }, line, None, "")).chain(beautify).collect(), None, ""));
+                    left.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Between), full_width: true, wrap: true, ..Style::default() }, std::iter::once(bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., grow: true, min_width: Some(0.), ..Style::default() }, line, None, "")).chain(beautify).collect(), None, ""));
                     match r.body_mode {
                         BodyMode::None => left.push(Node::text("This request has no body.", TextStyle::Muted)),
                         BodyMode::Form => left.push(pairs("form", &r.form, "Key")),
@@ -2603,7 +2799,11 @@ mod glue {
                 _ => left.push(pairs("params", &params, "Key")),
             }
             let savable = matches!(self.current(), Some(Open::Request(..)));
-            let right = if r.kind.streams() { stream_pane(r.kind, conn) } else { self.answer_pane(answer, savable) };
+            let right = if r.kind.streams() {
+                stream_pane(r.kind, conn)
+            } else {
+                self.answer_pane(answer, savable)
+            };
             main.push(Node::Panes { left, right, below: self.below, movable: Some("response-place".into()) });
         }
 
@@ -2618,13 +2818,15 @@ mod glue {
                 }
                 Err(e) => e,
             };
+            let done = self.copied.as_deref() == Some("code");
             let copy = Node::Box {
                 style: Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Center), width: Some(28.), height: Some(28.), radius: 4., hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() },
-                children: vec![Node::Icon { name: "copy".into(), color: Some(Token::Muted), size: Some(16.) }],
-                click: None,
-                value: String::new(),
+                // A check for a moment after the click, so the copy is seen to have happened.
+                children: vec![if done { Node::Icon { name: "check".into(), color: Some(Token::Accent), size: Some(16.) } } else { Node::Icon { name: "copy".into(), color: Some(Token::Muted), size: Some(16.) } }],
+                click: Some("copied".into()),
+                value: "code".into(),
                 copy: Some(code.clone()),
-                tip: Some("Copy the snippet".into()),
+                tip: Some(if done { "Copied".into() } else { "Copy the snippet".into() }),
                 keys: vec![],
                 pick: None,
             };
@@ -2655,8 +2857,9 @@ mod glue {
                 .collect();
             let list = bx(Style { width: Some(190.), gap: 2., ..Style::default() }, langs, None, "");
             // In the code box the scripts use, line numbers and all; with no event, nothing typed is kept.
-            let shown = Node::Form { id: "code-view".into(), fields: vec![Field { multiline: true, wrap: true, code: true, ..field("code", &self.code_lang, &code) }], submit: String::new(), inline: false, change: None };
-            let note = Node::Label { text: "Variables are filled in from the collection and the environment in use, tokens included.".into(), style: Style { grow: true, text_size: Some(TextSize::Xs), text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] };
+            let shown = Node::Form { id: "code-view".into(), fields: vec![Field { multiline: true, wrap: true, code: true, rows: 22, ..field("code", &self.code_lang, &code) }], submit: String::new(), inline: false, change: None };
+            let said = if done { "Copied to the clipboard." } else { "Variables are filled in from the collection and the environment in use, tokens included." };
+            let note = Node::Label { text: said.into(), style: Style { grow: true, text_size: Some(TextSize::Xs), text_color: Some(if done { Token::Accent } else { Token::Muted }), ..Style::default() }, marks: vec![] };
             let head = bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., full_width: true, ..Style::default() }, vec![note, copy], None, "");
             let code = bx(Style { grow: true, gap: 8., min_width: Some(0.), ..Style::default() }, vec![head, shown], None, "");
             vec![bx(Style { direction: Direction::Row, gap: 16., full_width: true, ..Style::default() }, vec![list, code], None, "")]
@@ -2783,7 +2986,7 @@ mod glue {
                 body.truncate(cut);
                 body += "\n… cut here: the answer is larger than 1 MB.";
             }
-            right.push(Node::Viewer { text: body });
+            right.push(Node::Viewer { text: body, code: true });
             right
         }
 
@@ -2887,7 +3090,7 @@ mod glue {
             right.push(if at == "headers" {
                 pairs("example-response-headers", &x.response_headers, "Key")
             } else {
-                Node::Viewer { text: model::pretty(&x.response) }
+                Node::Viewer { text: model::pretty(&x.response), code: true }
             });
             main.push(Node::Panes { left, right, below: self.below, movable: Some("response-place".into()) });
         }
@@ -2935,6 +3138,9 @@ mod glue {
         fn event(&mut self, id: &str, value: &str) {
             if !matches!(id, "drop" | "drop-request" | "run-next" | "stream-poll") {
                 self.notice = None;
+            }
+            if id != "stream-poll" {
+                self.copied = (id == "copied").then(|| value.to_owned());
             }
             let form: serde_json::Value = serde_json::from_str(value).unwrap_or_default();
             let text = |k: &str| form[k].as_str().unwrap_or_default().to_owned();
@@ -2986,12 +3192,14 @@ mod glue {
                     self.drafts.requests.push(Request::new("Untitled Request"));
                     self.open(Open::Draft(self.drafts.requests.len() - 1));
                 }
-                "save-ask" => {
-                    if let Some(Open::Draft(i)) = self.current() {
+                "save-ask" => match self.current() {
+                    Some(Open::Draft(i)) => {
                         let name = self.drafts.requests[i].name.clone();
                         self.saving = Some(Saving { draft: i, name, filter: String::new(), at: None, close: false });
                     }
-                }
+                    Some(open) => self.commit(open),
+                    None => {}
+                },
                 "save-name" | "save-filter" | "save-at" | "save-new-collection" => {
                     let picked = match id {
                         "save-at" => match self.item(value) {
@@ -3105,6 +3313,16 @@ mod glue {
                         self.open(Open::Request(ci, r.ri));
                     }
                 }
+                "tree-fold" => {
+                    if let Some(k) = self.fold_key(value) {
+                        if !self.shut.remove(&k) {
+                            self.shut.insert(k);
+                        }
+                        if let Err(e) = storage::set(FOLDS, &serde_json::to_string(&self.shut).unwrap_or_default()) {
+                            self.notice = Some((format!("Could not keep which folders are open: {e}"), true));
+                        }
+                    }
+                }
                 "tree" => match self.item(value) {
                     Some(Item::Collection(ci)) => self.open(Open::Settings(ci)),
                     Some(Item::Request(ci, ri)) => self.open(Open::Request(ci, ri)),
@@ -3158,6 +3376,10 @@ mod glue {
                         self.open(first);
                         let name = self.drafts.requests[i].name.clone();
                         self.saving = Some(Saving { draft: i, name, filter: String::new(), at: None, close: true });
+                    } else {
+                        self.commit(first);
+                        self.close_open(first);
+                        self.ask_next_close();
                     }
                 }
                 "closing-discard" => {
@@ -3175,7 +3397,12 @@ mod glue {
                         return;
                     }
                     match item {
-                        Some(Item::Request(ci, ri)) => self.collections[ci].1.requests[ri].name = name,
+                        Some(Item::Request(ci, ri)) => {
+                            if let Some((_, w)) = self.work.iter_mut().find(|(o, _)| *o == Open::Request(ci, ri)) {
+                                w.name = name.clone();
+                            }
+                            self.collections[ci].1.requests[ri].name = name;
+                        }
                         Some(Item::Collection(ci)) => self.collections[ci].1.name = name,
                         Some(Item::Example(ci, ri, ei)) => self.collections[ci].1.requests[ri].examples[ei].name = name,
                         _ => return,
