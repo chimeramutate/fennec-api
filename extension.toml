@@ -12,6 +12,7 @@ repository = "https://github.com/chimeramutate/portix-api-client"
 label = "Portix API Client"
 icon = "icons/api.svg"
 compact = true
+console = true
 
 # Keeps your collections on this computer, readable by you only.
 [[capabilities]]
