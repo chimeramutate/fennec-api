@@ -552,9 +552,12 @@ impl Request {
         }
         let graphql = self.kind == Kind::Graphql;
         // form-data and binary bodies are made by Portix, which sets their Content-Type.
-        let (body, kind) = if graphql { (format!("{}\n{}", self.query, self.variables), Some("application/json")) } else { match self.body_mode {
+        // JSON goes without its `//` and `/* */` comments, as Postman sends it.
+        let variables = strip_json_comments(&self.variables);
+        let (body, kind) = if graphql { (format!("{}\n{}", self.query, variables), Some("application/json")) } else { match self.body_mode {
             BodyMode::None | BodyMode::Multipart | BodyMode::File => (String::new(), None),
-            m @ (BodyMode::Json | BodyMode::Text | BodyMode::Javascript | BodyMode::Html | BodyMode::Xml) => (self.body.clone(), m.raw().map(|r| r.3)),
+            BodyMode::Json => (strip_json_comments(&self.body), BodyMode::Json.raw().map(|r| r.3)),
+            m @ (BodyMode::Text | BodyMode::Javascript | BodyMode::Html | BodyMode::Xml) => (self.body.clone(), m.raw().map(|r| r.3)),
             BodyMode::Form => (self.form.iter().filter(|p| p.on).map(|p| format!("{}={}", encode(&p.key), encode(&p.value))).collect::<Vec<_>>().join("&"), Some("application/x-www-form-urlencoded")),
         } };
         if let Some(kind) = kind.filter(|_| !has(&headers, "content-type")) {
@@ -576,9 +579,49 @@ impl Request {
             BodyMode::File => Some(Payload::File(self.file.clone())),
             _ => None,
         };
-        let body = if graphql { graphql_body(&fill(&self.query, &vars), &fill(&self.variables, &vars))? } else { fill(&body, &vars) };
+        let body = if graphql { graphql_body(&fill(&self.query, &vars), &fill(&variables, &vars))? } else { fill(&body, &vars) };
         Ok(Wire { url: fill(&self.url, &vars), headers: headers.into_iter().map(|(n, v)| (fill(&n, &vars), fill(&v, &vars))).collect(), body, payload })
     }
+}
+
+/// JSON with its `//` line and `/* */` block comments taken out, those in
+/// strings left; a block comment's line breaks stay, so lines keep their numbers.
+pub fn strip_json_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            match c {
+                '\\' => out.extend(chars.next()),
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match (c, chars.peek()) {
+            ('/', Some('/')) => while chars.next_if(|&c| c != '\n').is_some() {},
+            ('/', Some('*')) => {
+                chars.next();
+                let mut last = ' ';
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                    }
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+            }
+            _ => {
+                in_string = c == '"';
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// `{"query": …, "variables": …}`; no variables count as `{}`.
@@ -907,6 +950,24 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["variables"]["id"], "7");
         assert!(v["query"].as_str().unwrap().contains("user(id: $id)"));
+    }
+
+    #[test]
+    fn json_comments_are_left_out_but_not_in_strings() {
+        assert_eq!(strip_json_comments("{\n  \"a\": 1, // one\n  // \"b\": 2\n}"), "{\n  \"a\": 1, \n  \n}");
+        assert_eq!(strip_json_comments(r#"{"u": "http://x/*y*/", "q": "say \"//hi\""}"#), r#"{"u": "http://x/*y*/", "q": "say \"//hi\""}"#);
+        assert_eq!(strip_json_comments("[1, /* two\n three */ 4]"), "[1, \n 4]");
+        assert_eq!(strip_json_comments("[1 /*/ 2 */]"), "[1 ]", "the block's opening star does not close it");
+        let plain = "{\"é\": \"a\\\\\", \"b\": [1, 2]}\n";
+        assert_eq!(strip_json_comments(plain), plain, "no comments, the same bytes");
+        let mut r = Request { url: "http://x".into(), body_mode: BodyMode::Json, body: "{\"a\": 1 // note\n}".into(), ..Request::new("r") };
+        assert_eq!(r.wire(&Collection::default()).unwrap().body, "{\"a\": 1 \n}");
+        r.body_mode = BodyMode::Text;
+        assert_eq!(r.wire(&Collection::default()).unwrap().body, "{\"a\": 1 // note\n}", "text goes as typed");
+        let mut g = Request::new_graphql("q");
+        g.url = "http://x".into();
+        g.variables = "{\"id\": 7} // seven".into();
+        assert!(g.wire(&Collection::default()).unwrap().body.contains(r#""variables":{"id":7}"#));
     }
 
     #[test]
