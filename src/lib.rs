@@ -928,9 +928,6 @@ mod glue {
         Ok(Answer { url: format!("{url}/{}", r.rpc), status: 200, millis: a.millis, headers, body, grpc: Some(a.status), ..Answer::default() })
     }
 
-    /// The answer to `r`, sent as it is with `c`'s variables. The console
-    /// gets a line for it, as Postman's does: the request as it went out and
-    /// what came back, red when it failed or the status is 400 or more.
     /// A request ready to go, with what its answer is read and logged with.
     struct Prepared {
         url: String,
@@ -942,6 +939,9 @@ mod glue {
         auth: Auth,
     }
 
+    /// The answer to `r`, sent as it is with `c`'s variables. The console
+    /// gets a line for it, as Postman's does: the request as it went out and
+    /// what came back, red when it failed or the status is 400 or more.
     fn fetch(c: &Collection, r: &Request, jar: &[cookies::Cookie]) -> Result<Answer, String> {
         let p = prepare(c, r, jar)?;
         let got = http::send_bytes(&p.wire, &p.settings, p.payload.as_ref());
@@ -1663,9 +1663,16 @@ mod glue {
                 }
                 Some(Item::Request(ci, ri)) => {
                     let mut r = self.collections[ci].1.requests[ri].clone();
+                    // Changes not saved go with it; deleting it would drop them.
+                    let edits = self.work.iter().position(|(o, _)| *o == Open::Request(ci, ri)).map(|i| self.work.remove(i).1);
                     self.delete_request(ci, ri);
-                    r.folder = at;
+                    r.folder = at.clone();
                     self.collections[tci].1.requests.push(r);
+                    if let Some(mut w) = edits {
+                        w.folder = at;
+                        self.work.push((Open::Request(tci, self.collections[tci].1.requests.len() - 1), w));
+                        self.keep_work();
+                    }
                     self.save(tci);
                 }
                 // Not into itself, and not where it already is.
@@ -2764,7 +2771,7 @@ mod glue {
                             left.extend(file_rows(&r.files));
                         }
                         BodyMode::File => left.extend(binary_rows(&r.file)),
-                        _ => left.push(live("body", vec![Field { multiline: true, wrap: true, ..field("body", "", &r.body) }])),
+                        _ => left.push(live("body", vec![Field { multiline: true, wrap: true, code: true, ..field("body", "", &r.body) }])),
                     }
                 }
                 "settings" => left.extend(settings_rows(&r.settings, r.kind == Kind::Grpc)),
@@ -2793,7 +2800,7 @@ mod glue {
                     }
                 }
                 "message" => {
-                    left.push(live("ws-message", vec![Field { multiline: true, wrap: true, ..field("body", "", &r.body) }]));
+                    left.push(live("ws-message", vec![Field { multiline: true, wrap: true, code: true, ..field("body", "", &r.body) }]));
                     left.push(Node::row(vec![Node::Button { id: "ws-send".into(), label: "Send message".into(), primary: connected }]));
                 }
                 _ => left.push(pairs("params", &params, "Key")),
@@ -2857,7 +2864,7 @@ mod glue {
                 .collect();
             let list = bx(Style { width: Some(190.), gap: 2., ..Style::default() }, langs, None, "");
             // In the code box the scripts use, line numbers and all; with no event, nothing typed is kept.
-            let shown = Node::Form { id: "code-view".into(), fields: vec![Field { multiline: true, wrap: true, code: true, rows: 22, ..field("code", &self.code_lang, &code) }], submit: String::new(), inline: false, change: None };
+            let shown = Node::Form { id: "code-view".into(), fields: vec![Field { multiline: true, wrap: false, code: true, rows: 22, ..field("code", &self.code_lang, &code) }], submit: String::new(), inline: false, change: None };
             let said = if done { "Copied to the clipboard." } else { "Variables are filled in from the collection and the environment in use, tokens included." };
             let note = Node::Label { text: said.into(), style: Style { grow: true, text_size: Some(TextSize::Xs), text_color: Some(if done { Token::Accent } else { Token::Muted }), ..Style::default() }, marks: vec![] };
             let head = bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., full_width: true, ..Style::default() }, vec![note, copy], None, "");
@@ -2956,8 +2963,9 @@ mod glue {
                 } else if picture {
                     right.push(Node::Image { data: model::base64(bytes), height: Some(480.) });
                 } else {
-                    right.push(Node::text("The page opens in your browser, with its styles, images and scripts from its own address.", TextStyle::Muted));
-                    right.push(Node::Open { label: "Open in browser".into(), name: "response.html".into(), content: with_base(&a.body, &a.url) });
+                    let page = with_base(&a.body, &a.url);
+                    right.push(Node::Open { label: "Open in browser".into(), name: "response.html".into(), content: page.clone() });
+                    right.push(Node::Web { html: page, base: None, height: None });
                 }
                 return right;
             }
@@ -3054,7 +3062,7 @@ mod glue {
             let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] }];
             left.push(match tab {
                 "headers" => pairs("example-headers", &x.headers, "Key"),
-                "body" => live("example-body", vec![Field { multiline: true, wrap: true, ..field("body", "", &x.body) }]),
+                "body" => live("example-body", vec![Field { multiline: true, wrap: true, code: true, ..field("body", "", &x.body) }]),
                 _ => pairs("example-params", &params, "Key"),
             });
             // What came back, with the status it is filed under.
