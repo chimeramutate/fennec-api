@@ -1436,12 +1436,19 @@ mod glue {
             }
         }
 
+        /// Whether a tab shows the dot of unsaved changes, as Postman does:
+        /// a draft changed since it was made, or a request with work unsaved.
+        fn marked(&self, o: Open) -> bool {
+            match (&o, self.request(o)) {
+                (Open::Draft(_), Some((_, r))) => *r != Request::new(&r.name),
+                (Open::Request(..), Some(_)) => self.unsaved(o),
+                _ => false,
+            }
+        }
+
         /// What a tab shows as its title; empty when what it showed is gone.
         fn tab_label(&self, o: Open) -> String {
             match (&o, self.request(o)) {
-                // A draft changed since it was made shows a dot, as Postman does.
-                (Open::Draft(_), Some((_, r))) if *r != Request::new(&r.name) => format!("{}  {}  \u{2022}", tag(r).0, r.name),
-                (Open::Request(..), Some((_, r))) if self.unsaved(o) => format!("{}  {}  \u{2022}", tag(r).0, r.name),
                 (_, Some((_, r))) => format!("{}  {}", tag(r).0, r.name),
                 (Open::Settings(ci), _) => self.collections.get(*ci).map_or(String::new(), |(_, c)| c.name.clone()),
                 (Open::Example(ci, ri, ei), _) => self.example(*ci, *ri, *ei).map_or(String::new(), |(r, x)| format!("{}  {}", tag(r).0, x.name)),
@@ -2436,8 +2443,9 @@ mod glue {
                     })
                     .collect();
                 let closed = self.closed.iter().enumerate().map(|(i, (_, label))| Tab { id: i.to_string(), label: label.clone() }).collect();
+                let dirty = self.tabs.iter().enumerate().filter(|(_, (o, _))| self.marked(*o)).map(|(i, _)| i.to_string()).collect();
                 let menu = ["Close", "Close others", "Close to the right", "Close all", "Force close", "Force close all"].map(String::from).to_vec();
-                let tabs = Node::Tabs { id: "open".into(), tabs, selected: self.active.map(|i| i.to_string()), closable: true, add: Some("New HTTP request".into()), menu, find: true, closed };
+                let tabs = Node::Tabs { id: "open".into(), tabs, selected: self.active.map(|i| i.to_string()), closable: true, add: Some("New HTTP request".into()), menu, find: true, closed, dirty };
                 // The environment at the tabs' right, as in Postman: it holds for every request.
                 let env = (!self.environments.is_empty()).then(|| {
                     let options = std::iter::once(NO_ENV.to_owned()).chain(self.environments.iter().map(|e| e.name.clone())).collect();
@@ -2732,7 +2740,7 @@ mod glue {
                     },
                 })
                 .collect();
-            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] }];
+            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] }];
             match tab {
                 "auth" => {
                     left.push(Node::row(vec![Node::Select { id: "auth".into(), label: "Type".into(), options: model::AUTHS.map(String::from).to_vec(), selected: Some(r.auth.label().into()), colors: vec![], search: false }]));
@@ -2945,11 +2953,11 @@ mod glue {
                 t => t,
             };
             if let (Some(kept), "cookies") = (&site, at) {
-                right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] });
+                right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] });
                 right.extend(self.cookie_rows(kept, &a.url));
                 return right;
             }
-            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] });
+            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] });
             if at == "tests" {
                 for t in &a.tests {
                     right.push(if t.passed { Node::text(format!("\u{2713} {}", t.name), TextStyle::Body) } else { Node::text(format!("\u{00D7} {}: {}", t.name, t.message), TextStyle::Error) });
@@ -3059,7 +3067,7 @@ mod glue {
                 Tab { id: "headers".into(), label: count("Headers", on(&x.headers)) },
                 Tab { id: "body".into(), label: if x.body.is_empty() { "Body".into() } else { "Body \u{2022}".into() } },
             ];
-            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] }];
+            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] }];
             left.push(match tab {
                 "headers" => pairs("example-headers", &x.headers, "Key"),
                 "body" => live("example-body", vec![Field { multiline: true, wrap: true, code: true, ..field("body", "", &x.body) }]),
@@ -3094,7 +3102,7 @@ mod glue {
             let mut right = vec![bx(head, vec![Node::text("Response", TextStyle::Title), bx(Style::default(), status, None, "")], None, "")];
             let at = if self.answer_tab == "headers" { "headers" } else { "body" };
             let tabs = vec![Tab { id: "body".into(), label: "Body".into() }, Tab { id: "headers".into(), label: count("Headers", on(&x.response_headers)) }];
-            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] });
+            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] });
             right.push(if at == "headers" {
                 pairs("example-response-headers", &x.response_headers, "Key")
             } else {
@@ -3114,7 +3122,7 @@ mod glue {
         fn settings_page(&self, main: &mut Vec<Node>, c: &Collection) {
             let tab = |id: &str, label: &str| Tab { id: id.into(), label: label.into() };
             let tabs = vec![tab("overview", "Overview"), tab("auth", "Authorization"), tab("variables", "Variables"), tab("scripts", "Scripts")];
-            main.push(Node::Tabs { id: "collection-tab".into(), tabs, selected: Some(self.collection_tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] });
+            main.push(Node::Tabs { id: "collection-tab".into(), tabs, selected: Some(self.collection_tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] });
             match self.collection_tab {
                 "auth" => {
                     main.push(Node::text("Requests whose auth is Inherit use this.", TextStyle::Muted));
