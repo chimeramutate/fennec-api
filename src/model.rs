@@ -763,6 +763,29 @@ pub fn size(bytes: usize) -> String {
     }
 }
 
+/// A time as people read it. The host counts whole milliseconds, so less
+/// than one is "< 1 ms", not "0 ms".
+pub fn took(millis: u32) -> String {
+    match millis {
+        0 => "< 1 ms".into(),
+        m if m < 1000 => format!("{m} ms"),
+        // Cut, not rounded, so 9999 ms stays under 10 s.
+        m if m < 10_000 => format!("{}.{:02} s", m / 1000, m % 1000 / 10),
+        m if m < 60_000 => format!("{}.{} s", m / 1000, m % 1000 / 100),
+        m => format!("{} m {:02} s", m / 60_000, m / 1000 % 60),
+    }
+}
+
+/// A time to the nanosecond as people read it: "850 ns", "420 µs", then as
+/// `took` from a millisecond up.
+pub fn took_ns(nanos: u64) -> String {
+    match nanos {
+        n if n < 1000 => format!("{n} ns"),
+        n if n < 1_000_000 => format!("{} \u{b5}s", n / 1000),
+        n => took(u32::try_from(n / 1_000_000).unwrap_or(u32::MAX)),
+    }
+}
+
 /// What a status code means: the standard codes (RFC 9110 and the IANA registry).
 pub fn reason(status: u16) -> &'static str {
     match status {
@@ -994,6 +1017,8 @@ mod tests {
     #[test]
     fn dynamic_variables_fill_in_fresh_and_are_never_missing() {
         assert_eq!(iso(std::time::Duration::from_millis(1_765_613_109_123)), "2025-12-13T08:05:09.123Z");
+        assert_eq!([0, 7, 999, 1234, 9999, 12_345, 59_999, 65_000, 3_725_000].map(took), ["< 1 ms", "7 ms", "999 ms", "1.23 s", "9.99 s", "12.3 s", "59.9 s", "1 m 05 s", "62 m 05 s"]);
+        assert_eq!([0, 850, 999, 1000, 420_500, 999_999, 1_000_000, 3_420_000, 4_000_123_456].map(took_ns), ["0 ns", "850 ns", "999 ns", "1 \u{b5}s", "420 \u{b5}s", "999 \u{b5}s", "1 ms", "3 ms", "4.00 s"]);
         assert_eq!(iso(std::time::Duration::ZERO), "1970-01-01T00:00:00.000Z");
         let (a, b) = (dynamic("$guid").unwrap(), dynamic("$guid").unwrap());
         assert!(a != b && a.len() == 36 && a.as_bytes()[14] == b'4', "{a}");
