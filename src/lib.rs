@@ -117,7 +117,7 @@ mod glue {
         ri: usize,
         name: String,
         status: Result<u16, String>,
-        millis: u32,
+        nanos: u64,
         tests: Vec<script::Test>,
     }
 
@@ -414,7 +414,7 @@ mod glue {
     /// counting up while the page is drawn again. The Send button stops it.
     fn sending_pane(so_far: std::time::Duration) -> Vec<Node> {
         let quiet = Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() };
-        let time = Node::Label { text: model::took(u32::try_from(so_far.as_millis()).unwrap_or(u32::MAX)), style: Style { text_size: Some(TextSize::Base), bold: true, ..Style::default() }, marks: vec![] };
+        let time = Node::Label { text: model::took_ns(u64::try_from(so_far.as_nanos()).unwrap_or(u64::MAX)), style: Style { text_size: Some(TextSize::Base), bold: true, ..Style::default() }, marks: vec![] };
         vec![head(vec![], vec![]), middle(vec![Node::Label { text: "Sending request\u{2026}".into(), style: quiet, marks: vec![] }, time])]
     }
 
@@ -2121,8 +2121,8 @@ mod glue {
             let answer = self.send_one(Open::Request(ci, ri)).unwrap_or_else(|| Err("The request is gone.".into()));
             let Some(run) = &mut self.run else { return };
             let ran = match answer {
-                Ok(a) => Ran { ri, name, status: Ok(a.status), millis: a.millis, tests: a.tests },
-                Err(e) => Ran { ri, name, status: Err(e), millis: 0, tests: Vec::new() },
+                Ok(a) => Ran { ri, name, status: Ok(a.status), nanos: if a.nanos > 0 { a.nanos } else { u64::from(a.millis) * 1_000_000 }, tests: a.tests },
+                Err(e) => Ran { ri, name, status: Err(e), nanos: 0, tests: Vec::new() },
             };
             run.ran.push(ran);
             run.running = run.ran.len() < run.order.len();
@@ -2144,7 +2144,7 @@ mod glue {
             let failed = tests.iter().filter(|t| !t.passed).count();
             let bad = |r: &Ran| r.status.as_ref().map_or(true, |s| *s >= 400) || r.tests.iter().any(|t| !t.passed);
             let errors = run.ran.iter().filter(|r| bad(r)).count();
-            let millis: u32 = run.ran.iter().map(|r| r.millis).sum();
+            let nanos: u64 = run.ran.iter().map(|r| r.nanos).sum();
             let mut summary = format!("{} of {n} sent", run.ran.len());
             if errors > 0 {
                 summary += &format!(" \u{b7} {errors} failed");
@@ -2152,7 +2152,7 @@ mod glue {
             if !tests.is_empty() {
                 summary += &format!(" \u{b7} {} of {} tests passed", tests.len() - failed, tests.len());
             }
-            summary += &format!(" \u{b7} {}", model::took(millis));
+            summary += &format!(" \u{b7} {}", model::took_ns(nanos));
             main.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., ..Style::default() }, vec![button, label_node(&summary)], None, ""));
             let rows = run
                 .order
@@ -2166,7 +2166,7 @@ mod glue {
                         };
                         let passed = r.tests.iter().filter(|t| t.passed).count();
                         let tests = if r.tests.is_empty() { String::new() } else { format!("{passed} / {}", r.tests.len()) };
-                        Row { id: i.to_string(), cells: vec![r.name.clone(), status, if r.status.is_ok() { model::took(r.millis) } else { String::new() }, tests], status: Some(if bad(r) { Status::Error } else { Status::Ok }) }
+                        Row { id: i.to_string(), cells: vec![r.name.clone(), status, if r.status.is_ok() { model::took_ns(r.nanos) } else { String::new() }, tests], status: Some(if bad(r) { Status::Error } else { Status::Ok }) }
                     }
                     None => {
                         let name = c.requests.get(*ri).map_or(String::new(), |r| r.name.clone());
