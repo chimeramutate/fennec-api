@@ -38,6 +38,8 @@ mod glue {
     const ENV: &str = "environment";
     /// Where the response goes, as last moved: "below" the request, or beside it.
     const PLACE: &str = "response-place";
+    /// "hidden" while the sidebar is hidden, kept between runs.
+    const SIDEBAR: &str = "sidebar";
     /// The language Code snippet shows, kept between runs.
     const LANG: &str = "snippet-lang";
     /// The tree's collections, folders and requests closed, by where they are rather than their place in the list.
@@ -161,6 +163,8 @@ mod glue {
         loaded: bool,
         /// The response under the request rather than beside it.
         below: bool,
+        /// The sidebar of collections, environments and history is hidden.
+        hide_side: bool,
         /// (folder, collection), in the order shown.
         collections: Vec<(String, Collection)>,
         /// The files last read or written in each collection's folder, so a save writes only what changed.
@@ -602,13 +606,15 @@ mod glue {
             filter.push(icon_button("find-clear", "close", "Clear (Esc)", None));
         }
         let filter = keyed(bx(Style { grow: true, padding_x: 8., gap: 2., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceDark), ..row.clone() }, filter, None, ""), "escape", "find-clear");
-        bx(Style { gap: 4., padding_y: 4., ..row }, vec![filter, bx(Style::default(), add, None, ""), icon_button("import", "download", "Import a collection (Postman, Insomnia, Bruno, OpenAPI) or a Postman environment", Some(Pick::Text))], None, "")
+        let hide = icon_button("sidebar-hide", "menu_open", "Hide the sidebar", None);
+        bx(Style { gap: 4., padding_y: 4., ..row }, vec![filter, bx(Style::default(), add, None, ""), icon_button("import", "download", "Import a collection (Postman, Insomnia, Bruno, OpenAPI) or a Postman environment", Some(Pick::Text)), hide], None, "")
     }
 
     thread_local! {
         static STATE: RefCell<State> = RefCell::new(State {
             loaded: false,
             below: false,
+            hide_side: false,
             collections: Vec::new(),
             tabs: Vec::new(),
             closed: Vec::new(),
@@ -1243,6 +1249,7 @@ mod glue {
         fn load(&mut self) {
             self.loaded = true;
             self.below = storage::get(PLACE).as_deref() == Some("below");
+            self.hide_side = storage::get(SIDEBAR).as_deref() == Some("hidden");
             self.shut = serde_json::from_str(&storage::get(FOLDS).unwrap_or_default()).unwrap_or_default();
             self.code_lang = storage::get(LANG).filter(|l| snippet::LANGS.contains(&l.as_str())).unwrap_or_else(|| snippet::LANGS[0].into());
             self.environments = files::read(ENVS).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
@@ -2440,6 +2447,8 @@ mod glue {
             if let Some((text, error)) = &self.notice {
                 main.push(Node::text(text.clone(), if *error { TextStyle::Error } else { TextStyle::Muted }));
             }
+            // Hidden, the sidebar comes back from a button at the tabs' left.
+            let show = self.hide_side.then(|| icon_button("sidebar-show", "menu", "Show the sidebar", None));
             if !self.tabs.is_empty() {
                 let tabs = self
                     .tabs
@@ -2460,7 +2469,9 @@ mod glue {
                     let selected = if self.env().is_none() { NO_ENV.to_owned() } else { self.environment.clone() };
                     Node::row(vec![Node::Select { id: "environment".into(), label: String::new(), options, selected: Some(selected), colors: vec![], search: true }])
                 });
-                main.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., full_width: true, ..Style::default() }, std::iter::once(bx(Style { grow: true, ..Style::default() }, vec![tabs], None, "")).chain(env).collect(), None, ""));
+                main.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., full_width: true, ..Style::default() }, show.clone().into_iter().chain(std::iter::once(bx(Style { grow: true, ..Style::default() }, vec![tabs], None, ""))).chain(env).collect(), None, ""));
+            } else if let Some(show) = show.clone() {
+                main.push(Node::row(vec![show]));
             }
             // The request open, for its code snippet.
             let mut coded = None;
@@ -2561,7 +2572,8 @@ mod glue {
             }
             // Keys as in Postman: Cmd+Enter sends, Cmd+S saves (asking where, for a draft), Cmd+T opens a new request.
             let request = self.current().is_some_and(|o| self.request(o).is_some());
-            let keys: Vec<Key> = [("enter", "send", request), ("s", "save-ask", request), ("t", "open-add", true)]
+            // Cmd+B hides and shows the sidebar, as in VS Code.
+            let keys: Vec<Key> = [("enter", "send", request), ("s", "save-ask", request), ("t", "open-add", true), ("b", "sidebar-toggle", true)]
                 .into_iter()
                 .filter(|(.., on)| *on && self.saving.is_none() && self.closing.is_empty())
                 .flat_map(|(k, event, _)| ["cmd", "ctrl"].map(|m| Key { keys: format!("{m}-{k}"), event: event.into() }))
@@ -2586,7 +2598,7 @@ mod glue {
             if let Some((_, c)) = self.sharing.and_then(|ci| self.collections.get(ci)) {
                 main.push(share_dialog(c, self.share_format));
             }
-            Node::Split { side, main }
+            Node::Split { side: if self.hide_side { vec![] } else { side }, main }
         }
 
         /// Postman's Save request: a name, then the collection or folder to put it in.
@@ -3652,6 +3664,10 @@ mod glue {
                     }
                 }
                 "collection-variables" => self.edit_collection(|c| c.variables = rows()),
+                "sidebar-hide" | "sidebar-show" | "sidebar-toggle" => {
+                    self.hide_side = match id { "sidebar-hide" => true, "sidebar-show" => false, _ => !self.hide_side };
+                    let _ = storage::set(SIDEBAR, if self.hide_side { "hidden" } else { "" });
+                }
                 "response-place" => {
                     self.below = value == "below";
                     let _ = storage::set(PLACE, if self.below { "below" } else { "" });
