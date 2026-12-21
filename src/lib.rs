@@ -2447,8 +2447,6 @@ mod glue {
             if let Some((text, error)) = &self.notice {
                 main.push(Node::text(text.clone(), if *error { TextStyle::Error } else { TextStyle::Muted }));
             }
-            // Hidden, the sidebar comes back from a button at the tabs' left.
-            let show = self.hide_side.then(|| icon_button("sidebar-show", "menu", "Show the sidebar", None));
             if !self.tabs.is_empty() {
                 let tabs = self
                     .tabs
@@ -2469,9 +2467,7 @@ mod glue {
                     let selected = if self.env().is_none() { NO_ENV.to_owned() } else { self.environment.clone() };
                     Node::row(vec![Node::Select { id: "environment".into(), label: String::new(), options, selected: Some(selected), colors: vec![], search: true }])
                 });
-                main.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., full_width: true, ..Style::default() }, show.clone().into_iter().chain(std::iter::once(bx(Style { grow: true, ..Style::default() }, vec![tabs], None, ""))).chain(env).collect(), None, ""));
-            } else if let Some(show) = show.clone() {
-                main.push(Node::row(vec![show]));
+                main.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., full_width: true, ..Style::default() }, std::iter::once(bx(Style { grow: true, ..Style::default() }, vec![tabs], None, "")).chain(env).collect(), None, ""));
             }
             // The request open, for its code snippet.
             let mut coded = None;
@@ -2598,7 +2594,9 @@ mod glue {
             if let Some((_, c)) = self.sharing.and_then(|ci| self.collections.get(ci)) {
                 main.push(share_dialog(c, self.share_format));
             }
-            Node::Split { side: if self.hide_side { vec![] } else { side }, main }
+            // Its line is dragged to size the sidebar, or to shut and open it;
+            // shut, a button by the line, where the hide button was, opens it.
+            Node::Split { side: if self.hide_side { vec![] } else { side }, main, toggle: Some("sidebar".into()), icon: Some("menu".into()) }
         }
 
         /// Postman's Save request: a name, then the collection or folder to put it in.
@@ -3664,8 +3662,8 @@ mod glue {
                     }
                 }
                 "collection-variables" => self.edit_collection(|c| c.variables = rows()),
-                "sidebar-hide" | "sidebar-show" | "sidebar-toggle" => {
-                    self.hide_side = match id { "sidebar-hide" => true, "sidebar-show" => false, _ => !self.hide_side };
+                "sidebar" | "sidebar-hide" | "sidebar-toggle" => {
+                    self.hide_side = match id { "sidebar" => value == "shut", "sidebar-hide" => true, _ => !self.hide_side };
                     let _ = storage::set(SIDEBAR, if self.hide_side { "hidden" } else { "" });
                 }
                 "response-place" => {
