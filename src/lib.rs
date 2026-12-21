@@ -395,6 +395,14 @@ mod glue {
         Ok(())
     }
 
+    /// Why a send got no answer, as a card: a mark, a heading, then the reason.
+    fn failed(why: &str) -> Node {
+        let card = Style { direction: Direction::Row, align: Some(Place::Start), gap: 10., padding_x: 14., padding_y: 12., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceCard), ..Style::default() };
+        let heading = Node::Label { text: "Could not get a response".into(), style: Style { text_size: Some(TextSize::Sm), bold: true, ..Style::default() }, marks: vec![] };
+        let reason = Node::Label { text: why.into(), style: Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] };
+        bx(card, vec![Node::Icon { name: "close".into(), color: Some(Token::Danger), size: Some(16.) }, bx(Style { gap: 4., grow: true, ..Style::default() }, vec![heading, reason], None, "")], None, "")
+    }
+
     fn bx(style: Style, children: Vec<Node>, click: Option<&str>, value: &str) -> Node {
         Node::Box { style, children, click: click.map(str::to_owned), value: value.into(), copy: None, tip: None, keys: vec![], pick: None }
     }
@@ -2909,7 +2917,8 @@ mod glue {
                     )
                 }
                 // A message on its own line, where it can wrap.
-                Some(Err(e)) => return vec![Node::text("Response", TextStyle::Title), Node::text(e.clone(), if e == "Cancelled." { TextStyle::Muted } else { TextStyle::Error })],
+                Some(Err(e)) if e == "Cancelled." => return vec![Node::text("Response", TextStyle::Title), Node::text(e.clone(), TextStyle::Muted)],
+                Some(Err(e)) => return vec![Node::text("Response", TextStyle::Title), failed(e)],
                 None => Node::text("Press Send to see the response here.", TextStyle::Muted),
             };
             // A response that came back can be kept with its request, as Postman's Save as example does.
