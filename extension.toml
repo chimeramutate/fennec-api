@@ -1,6 +1,6 @@
 id = "api-client"
 name = "Portix API Client"
-version = "0.1.4"
+version = "0.1.5"
 schema_version = 1
 # The compact look, the tab finder, dialogs, method colours and file icons need Portix 0.1.16.
 min_portix = "0.1.16"
