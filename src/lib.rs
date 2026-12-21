@@ -2982,13 +2982,13 @@ mod glue {
                 None => vec![Node::text("Press Send to see the response here.", TextStyle::Muted)],
             };
             // A response that came back can be kept with its request, as Postman's Save as example does.
-            let save = (savable && matches!(answer, Some(Ok(a)) if a.grpc.is_none())).then(|| link("Save as example", "save-example"));
+            let save = (savable && matches!(answer, Some(Ok(a)) if a.grpc.is_none())).then(|| framed("save", "save-example", "Save as example in the collection", false));
             // The body to a file of the user's: text as it is, other bytes as they came.
             let keep = match answer {
                 Some(Ok(a)) if !a.body.is_empty() || !a.raw.is_empty() => Some(if a.raw.is_empty() && a.body.len() <= PASSED {
-                    Node::Save { id: "save-response".into(), label: "Save response\u{2026}".into(), name: response_file(a), content: a.body.clone(), base64: false }
+                    Node::Save { id: "save-response".into(), label: "Save response to a file".into(), name: response_file(a), content: a.body.clone(), base64: false, icon: Some("download".into()) }
                 } else if !a.raw.is_empty() && a.raw.len() <= PASSED {
-                    Node::Save { id: "save-response".into(), label: "Save response\u{2026}".into(), name: response_file(a), content: model::base64(&a.raw), base64: true }
+                    Node::Save { id: "save-response".into(), label: "Save response to a file".into(), name: response_file(a), content: model::base64(&a.raw), base64: true, icon: Some("download".into()) }
                 } else {
                     Node::text(format!("Larger than {} to save from here.", model::size(PASSED)), TextStyle::Muted)
                 }),
@@ -3035,7 +3035,7 @@ mod glue {
             if at == "preview" {
                 let bytes = if a.raw.is_empty() { a.body.as_bytes() } else { &a.raw };
                 if picture && bytes.len() > PASSED {
-                    right.push(Node::text(format!("The image is larger than {} to show here; Save response keeps it.", model::size(PASSED)), TextStyle::Muted));
+                    right.push(Node::text(format!("The image is larger than {} to show here; the download button above keeps it.", model::size(PASSED)), TextStyle::Muted));
                 } else if picture {
                     right.push(Node::Image { data: model::base64(bytes), height: Some(480.) });
                 } else {
@@ -3052,7 +3052,7 @@ mod glue {
             }
             if !a.raw.is_empty() {
                 let more = if page || picture { " See Preview, or" } else { "" };
-                right.push(Node::text(format!("{} of {}, not text.{more} Save response keeps it as it came.", model::size(a.raw.len()), if kind.is_empty() { "data" } else { kind.as_str() }), TextStyle::Muted));
+                right.push(Node::text(format!("{} of {}, not text.{more} The download button above keeps it as it came.", model::size(a.raw.len()), if kind.is_empty() { "data" } else { kind.as_str() }), TextStyle::Muted));
                 return right;
             }
             if a.body.is_empty() {
