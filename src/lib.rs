@@ -67,6 +67,8 @@ mod glue {
         url: String,
         status: u16,
         millis: u32,
+        /// The same time to the nanosecond, from Portix; 0 where only `millis` is known (gRPC).
+        nanos: u64,
         headers: Vec<(String, String)>,
         body: String,
         /// The bytes as they came, when they are not text (an image, a PDF).
@@ -75,6 +77,13 @@ mod glue {
         tests: Vec<script::Test>,
         /// gRPC's grpc-status, shown in place of the HTTP status.
         grpc: Option<u32>,
+    }
+
+    impl Answer {
+        /// How long it took, to the nanosecond where Portix said.
+        fn took(&self) -> String {
+            if self.nanos > 0 { model::took_ns(self.nanos) } else { model::took(self.millis) }
+        }
     }
 
     /// What an open tab shows.
@@ -224,7 +233,9 @@ mod glue {
         /// What a copy button just copied, so it shows a check until the next click.
         copied: Option<String>,
         /// Requests going out while the page goes on: the tab, Portix's id for it, and what reads and keeps its answer.
-        sending: Vec<(Open, u32, Prepared, Request)>,
+        /// Requests going out: their tab, the host's id, what went, the request as
+        /// it was kept, and when it left, for the time it has taken so far.
+        sending: Vec<(Open, u32, Prepared, Request, std::time::Instant)>,
         /// The last run, going on or done.
         run: Option<Run>,
         /// GraphQL schemas fetched this session, by the address asked.
@@ -399,6 +410,35 @@ mod glue {
         Ok(())
     }
 
+    /// A request still going out: how long so far, in the middle of the pane,
+    /// counting up while the page is drawn again. The Send button stops it.
+    fn sending_pane(so_far: std::time::Duration) -> Vec<Node> {
+        let quiet = Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() };
+        let time = Node::Label { text: model::took(u32::try_from(so_far.as_millis()).unwrap_or(u32::MAX)), style: Style { text_size: Some(TextSize::Base), bold: true, ..Style::default() }, marks: vec![] };
+        vec![head(vec![], vec![]), middle(vec![Node::Label { text: "Sending request\u{2026}".into(), style: quiet, marks: vec![] }, time])]
+    }
+
+    /// What stands in the pane's middle while there is no response to show.
+    fn middle(children: Vec<Node>) -> Node {
+        bx(Style { align: Some(Place::Center), justify: Some(Place::Center), gap: 6., grow: true, full_width: true, padding_y: 96., ..Style::default() }, children, None, "")
+    }
+
+    /// A status as an outlined pill in its colour, quieter than a filled one.
+    fn badge(tone: Token) -> Style {
+        Style { padding_x: 6., padding_y: 0., radius: 8., border: Some(tone), text_color: Some(tone), text_size: Some(TextSize::Xs), bold: true, ..Style::default() }
+    }
+
+    /// The pane's top line, the same while sending and once answered so nothing
+    /// jumps: the title, what came back, then its actions at the far end.
+    fn head(status: Vec<Node>, actions: Vec<Node>) -> Node {
+        let row = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., full_width: true, ..Style::default() };
+        let gap = bx(Style { grow: true, ..Style::default() }, vec![], None, "");
+        // Clear of the pane's handle at the right.
+        let handle = bx(Style { width: Some(24.), ..Style::default() }, vec![], None, "");
+        let title = Node::Label { text: "Response".into(), style: Style { text_size: Some(TextSize::Sm), bold: true, ..Style::default() }, marks: vec![] };
+        bx(row, std::iter::once(title).chain(status).chain([gap]).chain(actions).chain([handle]).collect(), None, "")
+    }
+
     /// Why a send got no answer, as a card: a mark, a heading, then the reason.
     fn failed(why: &str) -> Node {
         let card = Style { direction: Direction::Row, align: Some(Place::Start), gap: 10., padding_x: 14., padding_y: 12., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceCard), ..Style::default() };
@@ -502,7 +542,7 @@ mod glue {
         }
         body.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::End), gap: 8., ..Style::default() }, vec![
             dialog_button("share-cancel", "Cancel", false, true),
-            Node::Save { id: "export".into(), label: "Export…".into(), name, content, base64: false },
+            Node::Save { id: "export".into(), label: "Export…".into(), name, content, base64: false, icon: None },
         ], None, ""));
         overlay(dialog_card(&format!("Share {}", c.name), "share-cancel", body), "share-cancel")
     }
@@ -929,7 +969,7 @@ mod glue {
         let url = grpc::address(&w.url);
         let line = format!("gRPC {url}/{}", r.rpc);
         let a = grpc_call(c, r, &format!("/{}", r.rpc), messages, true).inspect_err(|e| host::error(&format!("{line} \u{b7} {e}")))?;
-        let said = format!("{line} \u{b7} {} {} \u{b7} {} ms", a.status, grpc::code(a.status), a.millis);
+        let said = format!("{line} \u{b7} {} {} \u{b7} {}", a.status, grpc::code(a.status), model::took(a.millis));
         if a.status == 0 { host::log(&said) } else { host::error(&said) }
         let decoded = grpc::decode(&m, &a.messages);
         let body = match (&decoded, a.messages.is_empty()) {
@@ -1008,18 +1048,20 @@ mod glue {
                 got = http::send_bytes(&wire, settings, payload.as_ref());
             }
         }
+        // The answer just given: its time to the nanosecond.
+        let nanos = http::took_nanos();
         let answer = got.map(|a| {
             // Text as text; other bytes kept as they are, with a readable stand-in for scripts.
             let (body, raw) = match String::from_utf8(a.body) {
                 Ok(text) => (text, Vec::new()),
                 Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), e.into_bytes()),
             };
-            Answer { url: url.clone(), status: a.status, millis: a.millis, headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(), body, raw, ..Answer::default() }
+            Answer { url: url.clone(), status: a.status, millis: a.millis, nanos, headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(), body, raw, ..Answer::default() }
         });
         match &answer {
             Ok(a) => {
                 let body = if a.raw.is_empty() { a.body.clone() } else { format!("{}, not text", model::size(a.raw.len())) };
-                let text = format!("{line} \u{b7} {} {} \u{b7} {} ms\n{sent}\n\nResponse headers{}\n\nResponse body\n{body}", a.status, model::reason(a.status), a.millis, shown(&a.headers));
+                let text = format!("{line} \u{b7} {} {} \u{b7} {}\n{sent}\n\nResponse headers{}\n\nResponse body\n{body}", a.status, model::reason(a.status), a.took(), shown(&a.headers));
                 if a.status >= 400 { host::error(&text) } else { host::log(&text) }
             }
             // The user's own Cancel is not a fault.
@@ -1118,7 +1160,7 @@ mod glue {
         let line = format!("{} {} (pm.sendRequest)", s.method, s.url);
         match http::send(&http::Request { method: s.method.clone(), url: s.url.clone(), headers, body: s.body.clone() }) {
             Ok(a) => {
-                let text = format!("{line} \u{b7} {} {} \u{b7} {} ms\n\nResponse body\n{}", a.status, model::reason(a.status), a.millis, a.body);
+                let text = format!("{line} \u{b7} {} {} \u{b7} {}\n\nResponse body\n{}", a.status, model::reason(a.status), model::took(a.millis), a.body);
                 if a.status >= 400 { host::error(&text) } else { host::log(&text) }
                 Ok(script::Got { code: a.status, millis: a.millis, headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(), body: a.body })
             }
@@ -1911,7 +1953,7 @@ mod glue {
                     i += 1;
                     continue;
                 };
-                let (open, _, p, kept) = self.sending.remove(i);
+                let (open, _, p, kept, _) = self.sending.remove(i);
                 let answer = finish(&p, got);
                 if let Ok(a) = &answer {
                     cookies::take(&mut self.jar, &a.url, &a.headers, now());
@@ -1951,7 +1993,16 @@ mod glue {
             Request { examples: Vec::new(), folder: Vec::new(), pre_script: String::new(), post_script: String::new(), ..k.filled(&own) }
         }
 
-        fn send(&mut self) {
+        /// Stops waiting for the request in front; it ends as cancelled.
+    fn cancel_send(&mut self) {
+        if let Some(at) = self.current().and_then(|o| self.sending.iter().position(|s| s.0 == o)) {
+            let (open, id, ..) = self.sending.remove(at);
+            http::cancel(id);
+            self.answer_to(open, Err("Cancelled.".into()));
+        }
+    }
+
+    fn send(&mut self) {
             let Some(open) = self.current() else { return };
             if self.start_send(open) {
                 return;
@@ -1984,7 +2035,7 @@ mod glue {
             let kept = self.kept(c, r);
             let started = prepare(&c.resolved(self.env()), r, &self.jar).and_then(|p| http::start(&p.wire, &p.settings, p.payload.as_ref()).map(|id| (id, p)));
             match started {
-                Ok((id, p)) => self.sending.push((open, id, p, kept)),
+                Ok((id, p)) => self.sending.push((open, id, p, kept, std::time::Instant::now())),
                 Err(e) => self.answer_to(open, Err(e)),
             }
             true
@@ -2124,7 +2175,7 @@ mod glue {
             if !tests.is_empty() {
                 summary += &format!(" \u{b7} {} of {} tests passed", tests.len() - failed, tests.len());
             }
-            summary += &format!(" \u{b7} {millis} ms");
+            summary += &format!(" \u{b7} {}", model::took(millis));
             main.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., ..Style::default() }, vec![button, label_node(&summary)], None, ""));
             let rows = run
                 .order
@@ -2138,7 +2189,7 @@ mod glue {
                         };
                         let passed = r.tests.iter().filter(|t| t.passed).count();
                         let tests = if r.tests.is_empty() { String::new() } else { format!("{passed} / {}", r.tests.len()) };
-                        Row { id: i.to_string(), cells: vec![r.name.clone(), status, format!("{} ms", r.millis), tests], status: Some(if bad(r) { Status::Error } else { Status::Ok }) }
+                        Row { id: i.to_string(), cells: vec![r.name.clone(), status, if r.status.is_ok() { model::took(r.millis) } else { String::new() }, tests], status: Some(if bad(r) { Status::Error } else { Status::Ok }) }
                     }
                     None => {
                         let name = c.requests.get(*ri).map_or(String::new(), |r| r.name.clone());
@@ -2689,8 +2740,8 @@ mod glue {
                 Kind::Websocket => ("wss://echo.example.com", if connected { "Disconnect" } else { "Connect" }),
                 Kind::Sse => ("https://api.example.com/events", if connected { "Disconnect" } else { "Connect" }),
                 Kind::Grpc => ("grpc://localhost:50051", "Send"),
-                // While it goes, another Send starts a parallel request; the page stays usable.
-                _ if self.current().is_some_and(|o| self.sending.iter().any(|(s, ..)| *s == o)) => ("https://api.example.com/users", "Send again"),
+                // While it goes, a plain Cancel stands where Send was, as Postman's does.
+                _ if self.current().is_some_and(|o| self.sending.iter().any(|(s, ..)| *s == o)) => ("https://api.example.com/users", ""),
                 _ => ("https://api.example.com/users", "Send"),
             };
             main.push(Node::row(vec![
@@ -2704,6 +2755,7 @@ mod glue {
                 },
             ]
             .into_iter()
+            .chain(submit.is_empty().then(|| Node::Button { id: "send-cancel".into(), label: "Cancel".into(), primary: false }))
             // As Postman's; the tab's dot says when there is something to save.
             .chain(std::iter::once(framed("save", "save-ask", "Save", false)))
             // ponytail: no snippet for gRPC; a grpcurl line would be the one to add.
@@ -2835,7 +2887,12 @@ mod glue {
             let right = if r.kind.streams() {
                 stream_pane(r.kind, conn)
             } else {
-                self.answer_pane(answer, savable)
+                let going = self.current().and_then(|o| self.sending.iter().find(|s| s.0 == o)).map(|s| s.4.elapsed());
+                match going {
+                    Some(so_far) => sending_pane(so_far),
+                    // A saved example keeps no time; a request, saved or a draft, shows it.
+                    None => self.answer_pane(answer, savable, !matches!(self.current(), Some(Open::Example(..)))),
+                }
             };
             main.push(Node::Panes { left, right, below: self.below, movable: Some("response-place".into()) });
         }
@@ -2899,7 +2956,7 @@ mod glue {
         }
 
         /// The answer beside the request, as in Bruno.
-        fn answer_pane(&self, answer: Option<&Result<Answer, String>>, savable: bool) -> Vec<Node> {
+        fn answer_pane(&self, answer: Option<&Result<Answer, String>>, savable: bool, timed: bool) -> Vec<Node> {
             let status = match answer {
                 // The status in a pill coloured by its class, the time and size quieter beside it.
                 Some(Ok(a)) => {
@@ -2912,24 +2969,17 @@ mod glue {
                         Some(code) => format!("{code} {}", grpc::code(code)),
                         None => format!("{} {}", a.status, model::reason(a.status)),
                     };
-                    let pill = Style { padding_x: 6., padding_y: 1., radius: 4., background: Some(tone), text_color: Some(Token::Bg), text_size: Some(TextSize::Sm), bold: true, ..Style::default() };
-                    let quiet = Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() };
-                    let row = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., ..Style::default() };
-                    bx(
-                        row,
-                        vec![
-                            bx(pill, vec![label_node(&said)], None, ""),
-                            // A saved example keeps no time.
-                            Node::Label { text: if savable { format!("{} ms \u{b7} {}", a.millis, model::size(a.raw.len().max(a.body.len() * usize::from(a.raw.is_empty())))) } else { model::size(a.body.len()) }, style: quiet, marks: vec![] },
-                        ],
-                        None,
-                        "",
-                    )
+                    let quiet = Style { text_size: Some(TextSize::Xs), text_color: Some(Token::Muted), ..Style::default() };
+                    vec![
+                        bx(badge(tone), vec![label_node(&said)], None, ""),
+                        // A saved example keeps no time.
+                        Node::Label { text: if timed { format!("{} \u{b7} {}", a.took(), model::size(a.raw.len().max(a.body.len() * usize::from(a.raw.is_empty())))) } else { model::size(a.body.len()) }, style: quiet, marks: vec![] },
+                    ]
                 }
                 // A message on its own line, where it can wrap.
-                Some(Err(e)) if e == "Cancelled." => return vec![Node::text("Response", TextStyle::Title), Node::text(e.clone(), TextStyle::Muted)],
-                Some(Err(e)) => return vec![Node::text("Response", TextStyle::Title), failed(e)],
-                None => Node::text("Press Send to see the response here.", TextStyle::Muted),
+                Some(Err(e)) if e == "Cancelled." => return vec![head(vec![], vec![]), middle(vec![Node::Label { text: "Request cancelled".into(), style: Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] }])],
+                Some(Err(e)) => return vec![head(vec![], vec![]), failed(e)],
+                None => vec![Node::text("Press Send to see the response here.", TextStyle::Muted)],
             };
             // A response that came back can be kept with its request, as Postman's Save as example does.
             let save = (savable && matches!(answer, Some(Ok(a)) if a.grpc.is_none())).then(|| link("Save as example", "save-example"));
@@ -2944,8 +2994,7 @@ mod glue {
                 }),
                 _ => None,
             };
-            // Beside the status, clear of the pane's handle at the right.
-            let mut right = vec![Node::row(std::iter::once(Node::text("Response", TextStyle::Title)).chain([status]).chain(save).chain(keep).collect())];
+            let mut right = vec![head(status, save.into_iter().chain(keep).collect())];
             let Some(Ok(a)) = answer else { return right };
             let kind = content_type(a);
             let page = kind.contains("html");
@@ -3458,6 +3507,8 @@ mod glue {
                     None => self.notice = Some(("That cURL command has no address to send to.".into(), true)),
                 },
                 "url" => self.edit(|r| r.url = text("url").trim().to_owned()),
+                // Cmd+Enter while its request goes stops it, as Cancel does.
+                "send" if self.current().is_some_and(|o| self.sending.iter().any(|s| s.0 == o)) => self.cancel_send(),
                 "send" => {
                     // Cmd+Enter sends no fields: the address is as last typed.
                     if !value.is_empty() {
@@ -3493,6 +3544,7 @@ mod glue {
                 "proto" => self.edit(|r| r.proto = Some(text("proto"))),
                 "ws-send" => self.ws_send(),
                 "stream-poll" => self.poll(),
+                "send-cancel" => self.cancel_send(),
                 "stream-clear" => {
                     let open = self.current();
                     if let Some((_, l)) = self.live.iter_mut().find(|(o, _)| Some(*o) == open) {
