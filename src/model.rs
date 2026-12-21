@@ -53,6 +53,17 @@ impl Collection {
         ]
     }
 
+    /// Every script it holds that is not blank.
+    pub fn all_scripts(&self) -> Vec<&str> {
+        std::iter::once([&self.pre_script, &self.post_script])
+            .chain(self.folders.iter().map(|f| [&f.pre_script, &f.post_script]))
+            .chain(self.requests.iter().map(|r| [&r.pre_script, &r.post_script]))
+            .flatten()
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .collect()
+    }
+
     pub fn script_count(&self) -> usize {
         self.script_places().iter().sum()
     }
@@ -1096,7 +1107,9 @@ mod tests {
         let mut c = Collection { post_script: "x".into(), folders: vec![Folder { path: vec!["f".into()], pre_script: " ".into(), post_script: "y".into() }], requests: vec![r], ..Default::default() };
         assert_eq!(c.script_places(), [1, 1, 1]);
         assert_eq!(c.script_count(), 3);
+        assert_eq!(c.all_scripts(), ["x", "y", "pm.sendRequest('http://x')"], "every script, the blank one left out");
         c.drop_scripts();
+        assert!(c.all_scripts().is_empty());
         assert_eq!(c.script_count(), 0);
         assert!(!c.has_credentials());
         c.requests[0].auth = Auth::Basic { username: String::new(), password: "p".into() };
