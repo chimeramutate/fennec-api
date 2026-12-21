@@ -38,6 +38,8 @@ mod glue {
     const ENV: &str = "environment";
     /// Where the response goes, as last moved: "below" the request, or beside it.
     const PLACE: &str = "response-place";
+    /// "hidden" while the sidebar is hidden, kept between runs.
+    const SIDEBAR: &str = "sidebar";
     /// The language Code snippet shows, kept between runs.
     const LANG: &str = "snippet-lang";
     /// The tree's collections, folders and requests closed, by where they are rather than their place in the list.
@@ -65,6 +67,8 @@ mod glue {
         url: String,
         status: u16,
         millis: u32,
+        /// The same time to the nanosecond, from Portix; 0 where only `millis` is known (gRPC).
+        nanos: u64,
         headers: Vec<(String, String)>,
         body: String,
         /// The bytes as they came, when they are not text (an image, a PDF).
@@ -73,6 +77,13 @@ mod glue {
         tests: Vec<script::Test>,
         /// gRPC's grpc-status, shown in place of the HTTP status.
         grpc: Option<u32>,
+    }
+
+    impl Answer {
+        /// How long it took, to the nanosecond where Portix said.
+        fn took(&self) -> String {
+            if self.nanos > 0 { model::took_ns(self.nanos) } else { model::took(self.millis) }
+        }
     }
 
     /// What an open tab shows.
@@ -106,7 +117,7 @@ mod glue {
         ri: usize,
         name: String,
         status: Result<u16, String>,
-        millis: u32,
+        nanos: u64,
         tests: Vec<script::Test>,
     }
 
@@ -155,12 +166,16 @@ mod glue {
         at: Option<(usize, Vec<String>)>,
         /// Asked for on closing its tab: the tab closes once saved.
         close: bool,
+        /// Asked for by Save as example on a draft: its answer becomes an example once saved.
+        example: bool,
     }
 
     struct State {
         loaded: bool,
         /// The response under the request rather than beside it.
         below: bool,
+        /// The sidebar of collections, environments and history is hidden.
+        hide_side: bool,
         /// (folder, collection), in the order shown.
         collections: Vec<(String, Collection)>,
         /// The files last read or written in each collection's folder, so a save writes only what changed.
@@ -220,7 +235,9 @@ mod glue {
         /// What a copy button just copied, so it shows a check until the next click.
         copied: Option<String>,
         /// Requests going out while the page goes on: the tab, Portix's id for it, and what reads and keeps its answer.
-        sending: Vec<(Open, u32, Prepared, Request)>,
+        /// Requests going out: their tab, the host's id, what went, the request as
+        /// it was kept, and when it left, for the time it has taken so far.
+        sending: Vec<(Open, u32, Prepared, Request, std::time::Instant)>,
         /// The last run, going on or done.
         run: Option<Run>,
         /// GraphQL schemas fetched this session, by the address asked.
@@ -395,6 +412,43 @@ mod glue {
         Ok(())
     }
 
+    /// A request still going out: how long so far, in the middle of the pane,
+    /// counting up while the page is drawn again. The Send button stops it.
+    fn sending_pane(so_far: std::time::Duration) -> Vec<Node> {
+        let quiet = Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() };
+        let time = Node::Label { text: model::took_ns(u64::try_from(so_far.as_nanos()).unwrap_or(u64::MAX)), style: Style { text_size: Some(TextSize::Base), bold: true, ..Style::default() }, marks: vec![] };
+        vec![head(vec![], vec![]), middle(vec![Node::Label { text: "Sending request\u{2026}".into(), style: quiet, marks: vec![] }, time])]
+    }
+
+    /// What stands in the pane's middle while there is no response to show.
+    fn middle(children: Vec<Node>) -> Node {
+        bx(Style { align: Some(Place::Center), justify: Some(Place::Center), gap: 6., grow: true, full_width: true, padding_y: 96., ..Style::default() }, children, None, "")
+    }
+
+    /// A status as an outlined pill in its colour, quieter than a filled one.
+    fn badge(tone: Token) -> Style {
+        Style { padding_x: 6., padding_y: 0., radius: 8., border: Some(tone), text_color: Some(tone), text_size: Some(TextSize::Xs), bold: true, ..Style::default() }
+    }
+
+    /// The pane's top line, the same while sending and once answered so nothing
+    /// jumps: the title, what came back, then its actions at the far end.
+    fn head(status: Vec<Node>, actions: Vec<Node>) -> Node {
+        let row = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., full_width: true, ..Style::default() };
+        let gap = bx(Style { grow: true, ..Style::default() }, vec![], None, "");
+        // Clear of the pane's handle at the right.
+        let handle = bx(Style { width: Some(24.), ..Style::default() }, vec![], None, "");
+        let title = Node::Label { text: "Response".into(), style: Style { text_size: Some(TextSize::Sm), bold: true, ..Style::default() }, marks: vec![] };
+        bx(row, std::iter::once(title).chain(status).chain([gap]).chain(actions).chain([handle]).collect(), None, "")
+    }
+
+    /// Why a send got no answer, as a card: a mark, a heading, then the reason.
+    fn failed(why: &str) -> Node {
+        let card = Style { direction: Direction::Row, align: Some(Place::Start), gap: 10., padding_x: 14., padding_y: 12., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceCard), ..Style::default() };
+        let heading = Node::Label { text: "Could not get a response".into(), style: Style { text_size: Some(TextSize::Sm), bold: true, ..Style::default() }, marks: vec![] };
+        let reason = Node::Label { text: why.into(), style: Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] };
+        bx(card, vec![Node::Icon { name: "close".into(), color: Some(Token::Danger), size: Some(16.) }, bx(Style { gap: 4., grow: true, ..Style::default() }, vec![heading, reason], None, "")], None, "")
+    }
+
     fn bx(style: Style, children: Vec<Node>, click: Option<&str>, value: &str) -> Node {
         Node::Box { style, children, click: click.map(str::to_owned), value: value.into(), copy: None, tip: None, keys: vec![], pick: None }
     }
@@ -490,7 +544,7 @@ mod glue {
         }
         body.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::End), gap: 8., ..Style::default() }, vec![
             dialog_button("share-cancel", "Cancel", false, true),
-            Node::Save { id: "export".into(), label: "Export…".into(), name, content, base64: false },
+            Node::Save { id: "export".into(), label: "Export…".into(), name, content, base64: false, icon: None },
         ], None, ""));
         overlay(dialog_card(&format!("Share {}", c.name), "share-cancel", body), "share-cancel")
     }
@@ -588,19 +642,21 @@ mod glue {
         // The filter fills the line on the left, as Postman's does; + and import sit on the right.
         let mut filter = vec![
             Node::Icon { name: "filter_list".into(), color: Some(Token::Muted), size: Some(16.) },
-            Node::Input { id: "find".into(), value: find.into(), placeholder: "Search".into(), style: Style { grow: true, ..Style::default() }, change: Some("find".into()), submit: None, multiline: false, bare: true },
+            Node::Input { id: "find".into(), value: find.into(), placeholder: "Search requests, URLs…".into(), style: Style { grow: true, min_width: Some(0.), ..Style::default() }, change: Some("find".into()), submit: None, multiline: false, bare: true },
         ];
         if !find.is_empty() {
             filter.push(icon_button("find-clear", "close", "Clear (Esc)", None));
         }
-        let filter = keyed(bx(Style { grow: true, padding_x: 8., gap: 2., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceDark), ..row.clone() }, filter, None, ""), "escape", "find-clear");
-        bx(Style { gap: 4., padding_y: 4., ..row }, vec![filter, bx(Style::default(), add, None, ""), icon_button("import", "download", "Import a collection (Postman, Insomnia, Bruno, OpenAPI) or a Postman environment", Some(Pick::Text))], None, "")
+        let filter = keyed(bx(Style { grow: true, min_width: Some(120.), padding_x: 8., gap: 6., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceDark), ..row.clone() }, filter, None, ""), "escape", "find-clear");
+        let hide = icon_button("sidebar-hide", "menu_open", "Hide the sidebar", None);
+        bx(Style { gap: 4., padding_y: 4., wrap: true, full_width: true, ..row }, vec![filter, bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 4., ..Style::default() }, add, None, ""), icon_button("import", "download", "Import a collection (Postman, Insomnia, Bruno, OpenAPI) or a Postman environment", Some(Pick::Text)), hide], None, "")
     }
 
     thread_local! {
         static STATE: RefCell<State> = RefCell::new(State {
             loaded: false,
             below: false,
+            hide_side: false,
             collections: Vec::new(),
             tabs: Vec::new(),
             closed: Vec::new(),
@@ -915,7 +971,7 @@ mod glue {
         let url = grpc::address(&w.url);
         let line = format!("gRPC {url}/{}", r.rpc);
         let a = grpc_call(c, r, &format!("/{}", r.rpc), messages, true).inspect_err(|e| host::error(&format!("{line} \u{b7} {e}")))?;
-        let said = format!("{line} \u{b7} {} {} \u{b7} {} ms", a.status, grpc::code(a.status), a.millis);
+        let said = format!("{line} \u{b7} {} {} \u{b7} {}", a.status, grpc::code(a.status), model::took(a.millis));
         if a.status == 0 { host::log(&said) } else { host::error(&said) }
         let decoded = grpc::decode(&m, &a.messages);
         let body = match (&decoded, a.messages.is_empty()) {
@@ -994,18 +1050,20 @@ mod glue {
                 got = http::send_bytes(&wire, settings, payload.as_ref());
             }
         }
+        // The answer just given: its time to the nanosecond.
+        let nanos = http::took_nanos();
         let answer = got.map(|a| {
             // Text as text; other bytes kept as they are, with a readable stand-in for scripts.
             let (body, raw) = match String::from_utf8(a.body) {
                 Ok(text) => (text, Vec::new()),
                 Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), e.into_bytes()),
             };
-            Answer { url: url.clone(), status: a.status, millis: a.millis, headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(), body, raw, ..Answer::default() }
+            Answer { url: url.clone(), status: a.status, millis: a.millis, nanos, headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(), body, raw, ..Answer::default() }
         });
         match &answer {
             Ok(a) => {
                 let body = if a.raw.is_empty() { a.body.clone() } else { format!("{}, not text", model::size(a.raw.len())) };
-                let text = format!("{line} \u{b7} {} {} \u{b7} {} ms\n{sent}\n\nResponse headers{}\n\nResponse body\n{body}", a.status, model::reason(a.status), a.millis, shown(&a.headers));
+                let text = format!("{line} \u{b7} {} {} \u{b7} {}\n{sent}\n\nResponse headers{}\n\nResponse body\n{body}", a.status, model::reason(a.status), a.took(), shown(&a.headers));
                 if a.status >= 400 { host::error(&text) } else { host::log(&text) }
             }
             // The user's own Cancel is not a fault.
@@ -1027,29 +1085,6 @@ mod glue {
     /// The answer's Content-Type, without its parameters, in lower case.
     fn content_type(a: &Answer) -> String {
         a.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()).unwrap_or_default()
-    }
-
-    /// A file name for the body: the address's last part when it has an extension, else one from its type.
-    fn response_file(a: &Answer) -> String {
-        let last = a.url.split(['?', '#']).next().unwrap_or_default().rsplit('/').next().unwrap_or_default();
-        if last.contains('.') && !last.starts_with('.') && last.len() < 100 {
-            return last.to_owned();
-        }
-        let ext = match content_type(a).as_str() {
-            t if t.contains("json") => "json",
-            t if t.contains("html") => "html",
-            t if t.contains("xml") => "xml",
-            "image/png" => "png",
-            "image/jpeg" => "jpg",
-            "image/gif" => "gif",
-            "image/webp" => "webp",
-            "image/svg+xml" => "svg",
-            "application/pdf" => "pdf",
-            t if t.starts_with("text/") => "txt",
-            _ if a.raw.is_empty() => "txt",
-            _ => "bin",
-        };
-        format!("response.{ext}")
     }
 
     /// A page with a `<base>` to its own address, so its relative links and styles load from there.
@@ -1104,7 +1139,7 @@ mod glue {
         let line = format!("{} {} (pm.sendRequest)", s.method, s.url);
         match http::send(&http::Request { method: s.method.clone(), url: s.url.clone(), headers, body: s.body.clone() }) {
             Ok(a) => {
-                let text = format!("{line} \u{b7} {} {} \u{b7} {} ms\n\nResponse body\n{}", a.status, model::reason(a.status), a.millis, a.body);
+                let text = format!("{line} \u{b7} {} {} \u{b7} {}\n\nResponse body\n{}", a.status, model::reason(a.status), model::took(a.millis), a.body);
                 if a.status >= 400 { host::error(&text) } else { host::log(&text) }
                 Ok(script::Got { code: a.status, millis: a.millis, headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(), body: a.body })
             }
@@ -1235,6 +1270,7 @@ mod glue {
         fn load(&mut self) {
             self.loaded = true;
             self.below = storage::get(PLACE).as_deref() == Some("below");
+            self.hide_side = storage::get(SIDEBAR).as_deref() == Some("hidden");
             self.shut = serde_json::from_str(&storage::get(FOLDS).unwrap_or_default()).unwrap_or_default();
             self.code_lang = storage::get(LANG).filter(|l| snippet::LANGS.contains(&l.as_str())).unwrap_or_else(|| snippet::LANGS[0].into());
             self.environments = files::read(ENVS).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
@@ -1436,12 +1472,19 @@ mod glue {
             }
         }
 
+        /// Whether a tab shows the dot of unsaved changes, as Postman does:
+        /// a draft changed since it was made, or a request with work unsaved.
+        fn marked(&self, o: Open) -> bool {
+            match (&o, self.request(o)) {
+                (Open::Draft(_), Some((_, r))) => *r != Request::new(&r.name),
+                (Open::Request(..), Some(_)) => self.unsaved(o),
+                _ => false,
+            }
+        }
+
         /// What a tab shows as its title; empty when what it showed is gone.
         fn tab_label(&self, o: Open) -> String {
             match (&o, self.request(o)) {
-                // A draft changed since it was made shows a dot, as Postman does.
-                (Open::Draft(_), Some((_, r))) if *r != Request::new(&r.name) => format!("{}  {}  \u{2022}", tag(r).0, r.name),
-                (Open::Request(..), Some((_, r))) if self.unsaved(o) => format!("{}  {}  \u{2022}", tag(r).0, r.name),
                 (_, Some((_, r))) => format!("{}  {}", tag(r).0, r.name),
                 (Open::Settings(ci), _) => self.collections.get(*ci).map_or(String::new(), |(_, c)| c.name.clone()),
                 (Open::Example(ci, ri, ei), _) => self.example(*ci, *ri, *ei).map_or(String::new(), |(r, x)| format!("{}  {}", tag(r).0, x.name)),
@@ -1889,7 +1932,7 @@ mod glue {
                     i += 1;
                     continue;
                 };
-                let (open, _, p, kept) = self.sending.remove(i);
+                let (open, _, p, kept, _) = self.sending.remove(i);
                 let answer = finish(&p, got);
                 if let Ok(a) = &answer {
                     cookies::take(&mut self.jar, &a.url, &a.headers, now());
@@ -1929,6 +1972,29 @@ mod glue {
             Request { examples: Vec::new(), folder: Vec::new(), pre_script: String::new(), post_script: String::new(), ..k.filled(&own) }
         }
 
+        /// The answer in front, kept as an example of its saved request, which then opens.
+        fn keep_example(&mut self) {
+            let Some(Open::Request(ci, ri)) = self.current() else { return };
+            let Some(Some(Ok(a))) = self.active.map(|i| &self.tabs[i].1) else { return };
+            let r = &self.collections[ci].1.requests[ri];
+            let name = (1..).map(|n| if n == 1 { "Example".to_owned() } else { format!("Example {n}") }).find(|n| !r.examples.iter().any(|x| x.name == *n)).unwrap_or_default();
+            let kv = |hs: &[(String, String)]| hs.iter().map(|(k, v)| Kv::new(k, v)).collect();
+            let x = model::Example { name, method: r.method.clone(), url: r.url.clone(), headers: r.headers.clone(), body: r.body.clone(), status: a.status, response_headers: kv(&a.headers), response: a.body.clone() };
+            self.collections[ci].1.requests[ri].examples.push(x);
+            let ei = self.collections[ci].1.requests[ri].examples.len() - 1;
+            self.save(ci);
+            self.open(Open::Example(ci, ri, ei));
+        }
+
+        /// Stops waiting for the request in front; it ends as cancelled.
+        fn cancel_send(&mut self) {
+            if let Some(at) = self.current().and_then(|o| self.sending.iter().position(|s| s.0 == o)) {
+                let (open, id, ..) = self.sending.remove(at);
+                http::cancel(id);
+                self.answer_to(open, Err("Cancelled.".into()));
+            }
+        }
+
         fn send(&mut self) {
             let Some(open) = self.current() else { return };
             if self.start_send(open) {
@@ -1962,7 +2028,7 @@ mod glue {
             let kept = self.kept(c, r);
             let started = prepare(&c.resolved(self.env()), r, &self.jar).and_then(|p| http::start(&p.wire, &p.settings, p.payload.as_ref()).map(|id| (id, p)));
             match started {
-                Ok((id, p)) => self.sending.push((open, id, p, kept)),
+                Ok((id, p)) => self.sending.push((open, id, p, kept, std::time::Instant::now())),
                 Err(e) => self.answer_to(open, Err(e)),
             }
             true
@@ -2071,8 +2137,8 @@ mod glue {
             let answer = self.send_one(Open::Request(ci, ri)).unwrap_or_else(|| Err("The request is gone.".into()));
             let Some(run) = &mut self.run else { return };
             let ran = match answer {
-                Ok(a) => Ran { ri, name, status: Ok(a.status), millis: a.millis, tests: a.tests },
-                Err(e) => Ran { ri, name, status: Err(e), millis: 0, tests: Vec::new() },
+                Ok(a) => Ran { ri, name, status: Ok(a.status), nanos: if a.nanos > 0 { a.nanos } else { u64::from(a.millis) * 1_000_000 }, tests: a.tests },
+                Err(e) => Ran { ri, name, status: Err(e), nanos: 0, tests: Vec::new() },
             };
             run.ran.push(ran);
             run.running = run.ran.len() < run.order.len();
@@ -2094,7 +2160,7 @@ mod glue {
             let failed = tests.iter().filter(|t| !t.passed).count();
             let bad = |r: &Ran| r.status.as_ref().map_or(true, |s| *s >= 400) || r.tests.iter().any(|t| !t.passed);
             let errors = run.ran.iter().filter(|r| bad(r)).count();
-            let millis: u32 = run.ran.iter().map(|r| r.millis).sum();
+            let nanos: u64 = run.ran.iter().map(|r| r.nanos).sum();
             let mut summary = format!("{} of {n} sent", run.ran.len());
             if errors > 0 {
                 summary += &format!(" \u{b7} {errors} failed");
@@ -2102,7 +2168,7 @@ mod glue {
             if !tests.is_empty() {
                 summary += &format!(" \u{b7} {} of {} tests passed", tests.len() - failed, tests.len());
             }
-            summary += &format!(" \u{b7} {millis} ms");
+            summary += &format!(" \u{b7} {}", model::took_ns(nanos));
             main.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., ..Style::default() }, vec![button, label_node(&summary)], None, ""));
             let rows = run
                 .order
@@ -2116,7 +2182,7 @@ mod glue {
                         };
                         let passed = r.tests.iter().filter(|t| t.passed).count();
                         let tests = if r.tests.is_empty() { String::new() } else { format!("{passed} / {}", r.tests.len()) };
-                        Row { id: i.to_string(), cells: vec![r.name.clone(), status, format!("{} ms", r.millis), tests], status: Some(if bad(r) { Status::Error } else { Status::Ok }) }
+                        Row { id: i.to_string(), cells: vec![r.name.clone(), status, if r.status.is_ok() { model::took_ns(r.nanos) } else { String::new() }, tests], status: Some(if bad(r) { Status::Error } else { Status::Ok }) }
                     }
                     None => {
                         let name = c.requests.get(*ri).map_or(String::new(), |r| r.name.clone());
@@ -2295,8 +2361,8 @@ mod glue {
 
         fn view(&self) -> Node {
             // One column with no gaps, so the sections sit close as Postman's do.
-            let q = self.find.trim().to_lowercase();
-            let has = |t: &str| t.to_lowercase().contains(&q);
+            let terms: Vec<_> = self.find.split_whitespace().map(str::to_lowercase).collect();
+            let matches = |fields: &[&str]| terms.iter().all(|term| fields.iter().any(|field| field.to_lowercase().contains(term)));
             let mut side = vec![side_head(self.adding, self.requesting, &self.find), section("side-collections", "Collections", !self.folded[0])];
             if self.folded[0] {
             } else if self.collections.is_empty() {
@@ -2308,8 +2374,11 @@ mod glue {
                     .enumerate()
                     // With a search, a collection named so shows whole, else only the requests that match, in their folders.
                     .filter_map(|(ci, (_, c))| {
-                        let whole = q.is_empty() || has(&c.name);
-                        let shown = move |r: &Request| whole || has(&r.name) || has(&r.url) || r.folder.iter().any(|f| has(f));
+                        let whole = matches(&[&c.name]);
+                        let matches = &matches;
+                        let shown = move |r: &Request| {
+                            whole || matches(&std::iter::once(r.name.as_str()).chain(std::iter::once(r.url.as_str())).chain(r.folder.iter().map(String::as_str)).collect::<Vec<_>>())
+                        };
                         (whole || c.requests.iter().any(shown)).then_some((ci, c, shown))
                     })
                     .map(|(ci, c, shown)| {
@@ -2360,7 +2429,7 @@ mod glue {
                 if self.environments.is_empty() {
                     side.push(Node::text("No environments yet. One holds variables such as a base URL for Dev or Prod.", TextStyle::Muted));
                 }
-                let shown: Vec<_> = self.environments.iter().enumerate().filter(|(_, e)| has(&e.name)).collect();
+                let shown: Vec<_> = self.environments.iter().enumerate().filter(|(_, e)| matches(&[&e.name])).collect();
                 if shown.is_empty() && !self.environments.is_empty() {
                     side.push(Node::text("No environment matches.", TextStyle::Muted));
                 }
@@ -2380,7 +2449,7 @@ mod glue {
                 // the collections show it; a click opens a copy to send again.
                 let menu = ["Delete", "Clear history"].map(String::from).to_vec();
                 let mut groups: Vec<TreeItem> = Vec::new();
-                for (i, s) in self.history.iter().enumerate().filter(|(_, s)| has(&s.request.url) || has(&s.request.name)) {
+                for (i, s) in self.history.iter().enumerate().filter(|(_, s)| matches(&[&s.request.url, &s.request.name])) {
                     let (tag, tone) = tag(&s.request);
                     let label = match &s.request {
                         // gRPC by its service and method: the address is the same for all of them.
@@ -2436,8 +2505,9 @@ mod glue {
                     })
                     .collect();
                 let closed = self.closed.iter().enumerate().map(|(i, (_, label))| Tab { id: i.to_string(), label: label.clone() }).collect();
+                let dirty = self.tabs.iter().enumerate().filter(|(_, (o, _))| self.marked(*o)).map(|(i, _)| i.to_string()).collect();
                 let menu = ["Close", "Close others", "Close to the right", "Close all", "Force close", "Force close all"].map(String::from).to_vec();
-                let tabs = Node::Tabs { id: "open".into(), tabs, selected: self.active.map(|i| i.to_string()), closable: true, add: Some("New HTTP request".into()), menu, find: true, closed };
+                let tabs = Node::Tabs { id: "open".into(), tabs, selected: self.active.map(|i| i.to_string()), closable: true, add: Some("New HTTP request".into()), menu, find: true, closed, dirty };
                 // The environment at the tabs' right, as in Postman: it holds for every request.
                 let env = (!self.environments.is_empty()).then(|| {
                     let options = std::iter::once(NO_ENV.to_owned()).chain(self.environments.iter().map(|e| e.name.clone())).collect();
@@ -2545,7 +2615,8 @@ mod glue {
             }
             // Keys as in Postman: Cmd+Enter sends, Cmd+S saves (asking where, for a draft), Cmd+T opens a new request.
             let request = self.current().is_some_and(|o| self.request(o).is_some());
-            let keys: Vec<Key> = [("enter", "send", request), ("s", "save-ask", request), ("t", "open-add", true)]
+            // Cmd+B hides and shows the sidebar, as in VS Code.
+            let keys: Vec<Key> = [("enter", "send", request), ("s", "save-ask", request), ("t", "open-add", true), ("b", "sidebar-toggle", true)]
                 .into_iter()
                 .filter(|(.., on)| *on && self.saving.is_none() && self.closing.is_empty())
                 .flat_map(|(k, event, _)| ["cmd", "ctrl"].map(|m| Key { keys: format!("{m}-{k}"), event: event.into() }))
@@ -2570,7 +2641,9 @@ mod glue {
             if let Some((_, c)) = self.sharing.and_then(|ci| self.collections.get(ci)) {
                 main.push(share_dialog(c, self.share_format));
             }
-            Node::Split { side, main }
+            // Its line is dragged to size the sidebar, or to shut and open it;
+            // shut, a button by the line, where the hide button was, opens it.
+            Node::Split { side: if self.hide_side { vec![] } else { side }, main, toggle: Some("sidebar".into()), icon: Some("menu".into()) }
         }
 
         /// Postman's Save request: a name, then the collection or folder to put it in.
@@ -2663,8 +2736,8 @@ mod glue {
                 Kind::Websocket => ("wss://echo.example.com", if connected { "Disconnect" } else { "Connect" }),
                 Kind::Sse => ("https://api.example.com/events", if connected { "Disconnect" } else { "Connect" }),
                 Kind::Grpc => ("grpc://localhost:50051", "Send"),
-                // While it goes, another Send starts a parallel request; the page stays usable.
-                _ if self.current().is_some_and(|o| self.sending.iter().any(|(s, ..)| *s == o)) => ("https://api.example.com/users", "Send again"),
+                // While it goes, a plain Cancel stands where Send was, as Postman's does.
+                _ if self.current().is_some_and(|o| self.sending.iter().any(|(s, ..)| *s == o)) => ("https://api.example.com/users", ""),
                 _ => ("https://api.example.com/users", "Send"),
             };
             main.push(Node::row(vec![
@@ -2678,6 +2751,7 @@ mod glue {
                 },
             ]
             .into_iter()
+            .chain(submit.is_empty().then(|| Node::Button { id: "send-cancel".into(), label: "Cancel".into(), primary: false }))
             // As Postman's; the tab's dot says when there is something to save.
             .chain(std::iter::once(framed("save", "save-ask", "Save", false)))
             // ponytail: no snippet for gRPC; a grpcurl line would be the one to add.
@@ -2732,7 +2806,7 @@ mod glue {
                     },
                 })
                 .collect();
-            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] }];
+            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] }];
             match tab {
                 "auth" => {
                     left.push(Node::row(vec![Node::Select { id: "auth".into(), label: "Type".into(), options: model::AUTHS.map(String::from).to_vec(), selected: Some(r.auth.label().into()), colors: vec![], search: false }]));
@@ -2805,11 +2879,17 @@ mod glue {
                 }
                 _ => left.push(pairs("params", &params, "Key")),
             }
-            let savable = matches!(self.current(), Some(Open::Request(..)));
+            // A draft's is kept once the draft is saved, as in Postman.
+            let savable = matches!(self.current(), Some(Open::Request(..) | Open::Draft(..)));
             let right = if r.kind.streams() {
                 stream_pane(r.kind, conn)
             } else {
-                self.answer_pane(answer, savable)
+                let going = self.current().and_then(|o| self.sending.iter().find(|s| s.0 == o)).map(|s| s.4.elapsed());
+                match going {
+                    Some(so_far) => sending_pane(so_far),
+                    // A saved example keeps no time; a request, saved or a draft, shows it.
+                    None => self.answer_pane(answer, savable, !matches!(self.current(), Some(Open::Example(..)))),
+                }
             };
             main.push(Node::Panes { left, right, below: self.below, movable: Some("response-place".into()) });
         }
@@ -2873,7 +2953,7 @@ mod glue {
         }
 
         /// The answer beside the request, as in Bruno.
-        fn answer_pane(&self, answer: Option<&Result<Answer, String>>, savable: bool) -> Vec<Node> {
+        fn answer_pane(&self, answer: Option<&Result<Answer, String>>, savable: bool, timed: bool) -> Vec<Node> {
             let status = match answer {
                 // The status in a pill coloured by its class, the time and size quieter beside it.
                 Some(Ok(a)) => {
@@ -2886,39 +2966,22 @@ mod glue {
                         Some(code) => format!("{code} {}", grpc::code(code)),
                         None => format!("{} {}", a.status, model::reason(a.status)),
                     };
-                    let pill = Style { padding_x: 6., padding_y: 1., radius: 4., background: Some(tone), text_color: Some(Token::Bg), text_size: Some(TextSize::Sm), bold: true, ..Style::default() };
-                    let quiet = Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() };
-                    let row = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., ..Style::default() };
-                    bx(
-                        row,
-                        vec![
-                            bx(pill, vec![label_node(&said)], None, ""),
-                            // A saved example keeps no time.
-                            Node::Label { text: if savable { format!("{} ms \u{b7} {}", a.millis, model::size(a.raw.len().max(a.body.len() * usize::from(a.raw.is_empty())))) } else { model::size(a.body.len()) }, style: quiet, marks: vec![] },
-                        ],
-                        None,
-                        "",
-                    )
+                    let quiet = Style { text_size: Some(TextSize::Xs), text_color: Some(Token::Muted), ..Style::default() };
+                    vec![
+                        bx(badge(tone), vec![label_node(&said)], None, ""),
+                        // A saved example keeps no time.
+                        Node::Label { text: if timed { format!("{} \u{b7} {}", a.took(), model::size(a.raw.len().max(a.body.len() * usize::from(a.raw.is_empty())))) } else { model::size(a.body.len()) }, style: quiet, marks: vec![] },
+                    ]
                 }
                 // A message on its own line, where it can wrap.
-                Some(Err(e)) => return vec![Node::text("Response", TextStyle::Title), Node::text(e.clone(), if e == "Cancelled." { TextStyle::Muted } else { TextStyle::Error })],
-                None => Node::text("Press Send to see the response here.", TextStyle::Muted),
+                Some(Err(e)) if e == "Cancelled." => return vec![head(vec![], vec![]), middle(vec![Node::Label { text: "Request cancelled".into(), style: Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] }])],
+                Some(Err(e)) => return vec![head(vec![], vec![]), failed(e)],
+                None => vec![Node::text("Press Send to see the response here.", TextStyle::Muted)],
             };
             // A response that came back can be kept with its request, as Postman's Save as example does.
-            let save = (savable && matches!(answer, Some(Ok(a)) if a.grpc.is_none())).then(|| link("Save as example", "save-example"));
+            let save = (savable && matches!(answer, Some(Ok(a)) if a.grpc.is_none())).then(|| framed("save", "save-example", "Save as example in the collection", false));
             // The body to a file of the user's: text as it is, other bytes as they came.
-            let keep = match answer {
-                Some(Ok(a)) if !a.body.is_empty() || !a.raw.is_empty() => Some(if a.raw.is_empty() && a.body.len() <= PASSED {
-                    Node::Save { id: "save-response".into(), label: "Save response\u{2026}".into(), name: response_file(a), content: a.body.clone(), base64: false }
-                } else if !a.raw.is_empty() && a.raw.len() <= PASSED {
-                    Node::Save { id: "save-response".into(), label: "Save response\u{2026}".into(), name: response_file(a), content: model::base64(&a.raw), base64: true }
-                } else {
-                    Node::text(format!("Larger than {} to save from here.", model::size(PASSED)), TextStyle::Muted)
-                }),
-                _ => None,
-            };
-            // Beside the status, clear of the pane's handle at the right.
-            let mut right = vec![Node::row(std::iter::once(Node::text("Response", TextStyle::Title)).chain([status]).chain(save).chain(keep).collect())];
+            let mut right = vec![head(status, save.into_iter().collect())];
             let Some(Ok(a)) = answer else { return right };
             let kind = content_type(a);
             let page = kind.contains("html");
@@ -2945,11 +3008,11 @@ mod glue {
                 t => t,
             };
             if let (Some(kept), "cookies") = (&site, at) {
-                right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] });
+                right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] });
                 right.extend(self.cookie_rows(kept, &a.url));
                 return right;
             }
-            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] });
+            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] });
             if at == "tests" {
                 for t in &a.tests {
                     right.push(if t.passed { Node::text(format!("\u{2713} {}", t.name), TextStyle::Body) } else { Node::text(format!("\u{00D7} {}: {}", t.name, t.message), TextStyle::Error) });
@@ -2959,7 +3022,7 @@ mod glue {
             if at == "preview" {
                 let bytes = if a.raw.is_empty() { a.body.as_bytes() } else { &a.raw };
                 if picture && bytes.len() > PASSED {
-                    right.push(Node::text(format!("The image is larger than {} to show here; Save response keeps it.", model::size(PASSED)), TextStyle::Muted));
+                    right.push(Node::text(format!("The image is larger than {} to show here.", model::size(PASSED)), TextStyle::Muted));
                 } else if picture {
                     right.push(Node::Image { data: model::base64(bytes), height: Some(480.) });
                 } else {
@@ -2975,8 +3038,8 @@ mod glue {
                 return right;
             }
             if !a.raw.is_empty() {
-                let more = if page || picture { " See Preview, or" } else { "" };
-                right.push(Node::text(format!("{} of {}, not text.{more} Save response keeps it as it came.", model::size(a.raw.len()), if kind.is_empty() { "data" } else { kind.as_str() }), TextStyle::Muted));
+                let more = if page || picture { " See Preview." } else { "" };
+                right.push(Node::text(format!("{} of {}, not text.{more}", model::size(a.raw.len()), if kind.is_empty() { "data" } else { kind.as_str() }), TextStyle::Muted));
                 return right;
             }
             if a.body.is_empty() {
@@ -3049,7 +3112,18 @@ mod glue {
             let line = Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., full_width: true, ..Style::default() };
             let method = Node::Label { text: x.method.clone(), style: Style { bold: true, mono: true, text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] };
             let url = Node::Form { id: "example-url".into(), fields: vec![field("url", "", &x.url)], submit: String::new(), inline: true, change: Some("example-url".into()) };
-            main.push(bx(line, vec![method, url], None, ""));
+            // As Postman's: the example's request in a new tab, to send from there.
+            let try_it = Node::Box {
+                style: Style { direction: Direction::Row, align: Some(Place::Center), gap: 6., height: Some(32.), padding_x: 14., radius: 6., background: Some(Token::Accent), text_color: Some(Token::Bg), text_size: Some(TextSize::Sm), bold: true, ..Style::default() },
+                children: vec![Node::Icon { name: "open_in_new".into(), color: Some(Token::Bg), size: Some(16.) }, label_node("Try")],
+                click: Some("example-try".into()),
+                value: String::new(),
+                copy: None,
+                tip: Some("Open this example's request in a new tab".into()),
+                keys: vec![],
+                pick: None,
+            };
+            main.push(bx(line, vec![method, url, try_it], None, ""));
             let params = Request { url: x.url.clone(), ..Request::new("") }.params();
             let on = |kv: &[Kv]| kv.iter().filter(|k| k.on).count();
             let count = |label: &str, n: usize| if n == 0 { label.to_owned() } else { format!("{label} ({n})") };
@@ -3059,7 +3133,7 @@ mod glue {
                 Tab { id: "headers".into(), label: count("Headers", on(&x.headers)) },
                 Tab { id: "body".into(), label: if x.body.is_empty() { "Body".into() } else { "Body \u{2022}".into() } },
             ];
-            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] }];
+            let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] }];
             left.push(match tab {
                 "headers" => pairs("example-headers", &x.headers, "Key"),
                 "body" => live("example-body", vec![Field { multiline: true, wrap: true, code: true, ..field("body", "", &x.body) }]),
@@ -3094,7 +3168,7 @@ mod glue {
             let mut right = vec![bx(head, vec![Node::text("Response", TextStyle::Title), bx(Style::default(), status, None, "")], None, "")];
             let at = if self.answer_tab == "headers" { "headers" } else { "body" };
             let tabs = vec![Tab { id: "body".into(), label: "Body".into() }, Tab { id: "headers".into(), label: count("Headers", on(&x.response_headers)) }];
-            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] });
+            right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] });
             right.push(if at == "headers" {
                 pairs("example-response-headers", &x.response_headers, "Key")
             } else {
@@ -3114,7 +3188,7 @@ mod glue {
         fn settings_page(&self, main: &mut Vec<Node>, c: &Collection) {
             let tab = |id: &str, label: &str| Tab { id: id.into(), label: label.into() };
             let tabs = vec![tab("overview", "Overview"), tab("auth", "Authorization"), tab("variables", "Variables"), tab("scripts", "Scripts")];
-            main.push(Node::Tabs { id: "collection-tab".into(), tabs, selected: Some(self.collection_tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![] });
+            main.push(Node::Tabs { id: "collection-tab".into(), tabs, selected: Some(self.collection_tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] });
             match self.collection_tab {
                 "auth" => {
                     main.push(Node::text("Requests whose auth is Inherit use this.", TextStyle::Muted));
@@ -3196,6 +3270,19 @@ mod glue {
                 }
                 "collection-tab" => self.collection_tab = ["overview", "auth", "variables", "scripts"].into_iter().find(|t| *t == value).unwrap_or("overview"),
                 "new-http" => self.new_request(Kind::Http),
+                // The example's request as a new draft, with its request's auth and settings.
+                "example-try" => {
+                    let Some(Open::Example(ci, ri, ei)) = self.current() else { return };
+                    let Some((r, x)) = self.example(ci, ri, ei) else { return };
+                    let mut tried = r.clone();
+                    (tried.method, tried.url, tried.headers, tried.body) = (x.method.clone(), x.url.clone(), x.headers.clone(), x.body.clone());
+                    tried.examples.clear();
+                    tried.params_off.clear();
+                    // An example keeps no scripts, and a folder's scripts run only once it is trusted.
+                    (tried.pre_script, tried.post_script) = (String::new(), String::new());
+                    self.drafts.requests.push(tried);
+                    self.open(Open::Draft(self.drafts.requests.len() - 1));
+                }
                 "open-add" => {
                     self.drafts.requests.push(Request::new("Untitled Request"));
                     self.open(Open::Draft(self.drafts.requests.len() - 1));
@@ -3203,7 +3290,7 @@ mod glue {
                 "save-ask" => match self.current() {
                     Some(Open::Draft(i)) => {
                         let name = self.drafts.requests[i].name.clone();
-                        self.saving = Some(Saving { draft: i, name, filter: String::new(), at: None, close: false });
+                        self.saving = Some(Saving { draft: i, name, filter: String::new(), at: None, close: false, example: false });
                     }
                     Some(open) => self.commit(open),
                     None => {}
@@ -3232,7 +3319,7 @@ mod glue {
                 }
                 "save-cancel" => self.saving = None,
                 "save-do" => {
-                    let Some(Saving { draft, mut name, at: Some((ci, folder)), close, .. }) = self.saving.take() else { return };
+                    let Some(Saving { draft, mut name, at: Some((ci, folder)), close, example, .. }) = self.saving.take() else { return };
                     // Enter in the name field sends the name as typed, even within the pause after typing.
                     if !value.is_empty() {
                         name = value.to_owned();
@@ -3250,6 +3337,9 @@ mod glue {
                         }
                     }
                     self.open(saved);
+                    if example {
+                        self.keep_example();
+                    }
                     if close {
                         self.close_open(saved);
                         self.ask_next_close();
@@ -3286,19 +3376,13 @@ mod glue {
                     self.edit(|r| r.query = if r.query.trim().is_empty() { q.clone() } else { format!("{}\n\n{q}", r.query.trim_end()) });
                     self.tab = "query";
                 }
-                "save-response" => self.notice = Some((format!("Saved {value}."), false)),
-                "save-example" => {
-                    let Some(Open::Request(ci, ri)) = self.current() else { return };
-                    let Some(Some(Ok(a))) = self.active.map(|i| &self.tabs[i].1) else { return };
-                    let r = &self.collections[ci].1.requests[ri];
-                    let name = (1..).map(|n| if n == 1 { "Example".to_owned() } else { format!("Example {n}") }).find(|n| !r.examples.iter().any(|x| x.name == *n)).unwrap_or_default();
-                    let kv = |hs: &[(String, String)]| hs.iter().map(|(k, v)| Kv::new(k, v)).collect();
-                    let x = model::Example { name, method: r.method.clone(), url: r.url.clone(), headers: r.headers.clone(), body: r.body.clone(), status: a.status, response_headers: kv(&a.headers), response: a.body.clone() };
-                    self.collections[ci].1.requests[ri].examples.push(x);
-                    let ei = self.collections[ci].1.requests[ri].examples.len() - 1;
-                    self.save(ci);
-                    self.open(Open::Example(ci, ri, ei));
-                }
+                "save-example" => match self.current() {
+                    Some(Open::Draft(i)) => {
+                        let name = self.drafts.requests[i].name.clone();
+                        self.saving = Some(Saving { draft: i, name, filter: String::new(), at: None, close: false, example: true });
+                    }
+                    _ => self.keep_example(),
+                },
                 "import" => self.import(value),
                 "collection-open" => self.open_folder(value),
                 "run-next" => self.run_next(),
@@ -3383,7 +3467,7 @@ mod glue {
                     if let Open::Draft(i) = first {
                         self.open(first);
                         let name = self.drafts.requests[i].name.clone();
-                        self.saving = Some(Saving { draft: i, name, filter: String::new(), at: None, close: true });
+                        self.saving = Some(Saving { draft: i, name, filter: String::new(), at: None, close: true, example: false });
                     } else {
                         self.commit(first);
                         self.close_open(first);
@@ -3431,6 +3515,8 @@ mod glue {
                     None => self.notice = Some(("That cURL command has no address to send to.".into(), true)),
                 },
                 "url" => self.edit(|r| r.url = text("url").trim().to_owned()),
+                // Cmd+Enter while its request goes stops it, as Cancel does.
+                "send" if self.current().is_some_and(|o| self.sending.iter().any(|s| s.0 == o)) => self.cancel_send(),
                 "send" => {
                     // Cmd+Enter sends no fields: the address is as last typed.
                     if !value.is_empty() {
@@ -3466,6 +3552,7 @@ mod glue {
                 "proto" => self.edit(|r| r.proto = Some(text("proto"))),
                 "ws-send" => self.ws_send(),
                 "stream-poll" => self.poll(),
+                "send-cancel" => self.cancel_send(),
                 "stream-clear" => {
                     let open = self.current();
                     if let Some((_, l)) = self.live.iter_mut().find(|(o, _)| Some(*o) == open) {
@@ -3635,6 +3722,10 @@ mod glue {
                     }
                 }
                 "collection-variables" => self.edit_collection(|c| c.variables = rows()),
+                "sidebar" | "sidebar-hide" | "sidebar-toggle" => {
+                    self.hide_side = match id { "sidebar" => value == "shut", "sidebar-hide" => true, _ => !self.hide_side };
+                    let _ = storage::set(SIDEBAR, if self.hide_side { "hidden" } else { "" });
+                }
                 "response-place" => {
                     self.below = value == "below";
                     let _ = storage::set(PLACE, if self.below { "below" } else { "" });
