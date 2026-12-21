@@ -2737,7 +2737,7 @@ mod glue {
                 Kind::Sse => ("https://api.example.com/events", if connected { "Disconnect" } else { "Connect" }),
                 Kind::Grpc => ("grpc://localhost:50051", "Send"),
                 // While it goes, a plain Cancel stands where Send was, as Postman's does.
-                _ if self.current().is_some_and(|o| self.sending.iter().any(|(s, ..)| *s == o)) => ("https://api.example.com/users", ""),
+                _ if self.current().is_some_and(|o| self.sending.iter().any(|(s, ..)| *s == o)) => ("https://api.example.com/users", "Cancel"),
                 _ => ("https://api.example.com/users", "Send"),
             };
             main.push(Node::row(vec![
@@ -2751,7 +2751,6 @@ mod glue {
                 },
             ]
             .into_iter()
-            .chain(submit.is_empty().then(|| Node::Button { id: "send-cancel".into(), label: "Cancel".into(), primary: false }))
             // As Postman's; the tab's dot says when there is something to save.
             .chain(std::iter::once(framed("save", "save-ask", "Save", false)))
             // ponytail: no snippet for gRPC; a grpcurl line would be the one to add.
