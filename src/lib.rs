@@ -642,14 +642,14 @@ mod glue {
         // The filter fills the line on the left, as Postman's does; + and import sit on the right.
         let mut filter = vec![
             Node::Icon { name: "filter_list".into(), color: Some(Token::Muted), size: Some(16.) },
-            Node::Input { id: "find".into(), value: find.into(), placeholder: "Search".into(), style: Style { grow: true, ..Style::default() }, change: Some("find".into()), submit: None, multiline: false, bare: true },
+            Node::Input { id: "find".into(), value: find.into(), placeholder: "Search requests, URLs…".into(), style: Style { grow: true, min_width: Some(0.), ..Style::default() }, change: Some("find".into()), submit: None, multiline: false, bare: true },
         ];
         if !find.is_empty() {
             filter.push(icon_button("find-clear", "close", "Clear (Esc)", None));
         }
-        let filter = keyed(bx(Style { grow: true, padding_x: 8., gap: 2., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceDark), ..row.clone() }, filter, None, ""), "escape", "find-clear");
+        let filter = keyed(bx(Style { grow: true, min_width: Some(120.), padding_x: 8., gap: 6., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceDark), ..row.clone() }, filter, None, ""), "escape", "find-clear");
         let hide = icon_button("sidebar-hide", "menu_open", "Hide the sidebar", None);
-        bx(Style { gap: 4., padding_y: 4., ..row }, vec![filter, bx(Style::default(), add, None, ""), icon_button("import", "download", "Import a collection (Postman, Insomnia, Bruno, OpenAPI) or a Postman environment", Some(Pick::Text)), hide], None, "")
+        bx(Style { gap: 4., padding_y: 4., wrap: true, full_width: true, ..row }, vec![filter, bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 4., ..Style::default() }, add, None, ""), icon_button("import", "download", "Import a collection (Postman, Insomnia, Bruno, OpenAPI) or a Postman environment", Some(Pick::Text)), hide], None, "")
     }
 
     thread_local! {
@@ -2361,8 +2361,8 @@ mod glue {
 
         fn view(&self) -> Node {
             // One column with no gaps, so the sections sit close as Postman's do.
-            let q = self.find.trim().to_lowercase();
-            let has = |t: &str| t.to_lowercase().contains(&q);
+            let terms: Vec<_> = self.find.split_whitespace().map(str::to_lowercase).collect();
+            let matches = |fields: &[&str]| terms.iter().all(|term| fields.iter().any(|field| field.to_lowercase().contains(term)));
             let mut side = vec![side_head(self.adding, self.requesting, &self.find), section("side-collections", "Collections", !self.folded[0])];
             if self.folded[0] {
             } else if self.collections.is_empty() {
@@ -2374,8 +2374,11 @@ mod glue {
                     .enumerate()
                     // With a search, a collection named so shows whole, else only the requests that match, in their folders.
                     .filter_map(|(ci, (_, c))| {
-                        let whole = q.is_empty() || has(&c.name);
-                        let shown = move |r: &Request| whole || has(&r.name) || has(&r.url) || r.folder.iter().any(|f| has(f));
+                        let whole = matches(&[&c.name]);
+                        let matches = &matches;
+                        let shown = move |r: &Request| {
+                            whole || matches(&std::iter::once(r.name.as_str()).chain(std::iter::once(r.url.as_str())).chain(r.folder.iter().map(String::as_str)).collect::<Vec<_>>())
+                        };
                         (whole || c.requests.iter().any(shown)).then_some((ci, c, shown))
                     })
                     .map(|(ci, c, shown)| {
@@ -2426,7 +2429,7 @@ mod glue {
                 if self.environments.is_empty() {
                     side.push(Node::text("No environments yet. One holds variables such as a base URL for Dev or Prod.", TextStyle::Muted));
                 }
-                let shown: Vec<_> = self.environments.iter().enumerate().filter(|(_, e)| has(&e.name)).collect();
+                let shown: Vec<_> = self.environments.iter().enumerate().filter(|(_, e)| matches(&[&e.name])).collect();
                 if shown.is_empty() && !self.environments.is_empty() {
                     side.push(Node::text("No environment matches.", TextStyle::Muted));
                 }
@@ -2446,7 +2449,7 @@ mod glue {
                 // the collections show it; a click opens a copy to send again.
                 let menu = ["Delete", "Clear history"].map(String::from).to_vec();
                 let mut groups: Vec<TreeItem> = Vec::new();
-                for (i, s) in self.history.iter().enumerate().filter(|(_, s)| has(&s.request.url) || has(&s.request.name)) {
+                for (i, s) in self.history.iter().enumerate().filter(|(_, s)| matches(&[&s.request.url, &s.request.name])) {
                     let (tag, tone) = tag(&s.request);
                     let label = match &s.request {
                         // gRPC by its service and method: the address is the same for all of them.
