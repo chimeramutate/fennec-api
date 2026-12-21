@@ -166,6 +166,8 @@ mod glue {
         at: Option<(usize, Vec<String>)>,
         /// Asked for on closing its tab: the tab closes once saved.
         close: bool,
+        /// Asked for by Save as example on a draft: its answer becomes an example once saved.
+        example: bool,
     }
 
     struct State {
@@ -1970,16 +1972,30 @@ mod glue {
             Request { examples: Vec::new(), folder: Vec::new(), pre_script: String::new(), post_script: String::new(), ..k.filled(&own) }
         }
 
-        /// Stops waiting for the request in front; it ends as cancelled.
-    fn cancel_send(&mut self) {
-        if let Some(at) = self.current().and_then(|o| self.sending.iter().position(|s| s.0 == o)) {
-            let (open, id, ..) = self.sending.remove(at);
-            http::cancel(id);
-            self.answer_to(open, Err("Cancelled.".into()));
+        /// The answer in front, kept as an example of its saved request, which then opens.
+        fn keep_example(&mut self) {
+            let Some(Open::Request(ci, ri)) = self.current() else { return };
+            let Some(Some(Ok(a))) = self.active.map(|i| &self.tabs[i].1) else { return };
+            let r = &self.collections[ci].1.requests[ri];
+            let name = (1..).map(|n| if n == 1 { "Example".to_owned() } else { format!("Example {n}") }).find(|n| !r.examples.iter().any(|x| x.name == *n)).unwrap_or_default();
+            let kv = |hs: &[(String, String)]| hs.iter().map(|(k, v)| Kv::new(k, v)).collect();
+            let x = model::Example { name, method: r.method.clone(), url: r.url.clone(), headers: r.headers.clone(), body: r.body.clone(), status: a.status, response_headers: kv(&a.headers), response: a.body.clone() };
+            self.collections[ci].1.requests[ri].examples.push(x);
+            let ei = self.collections[ci].1.requests[ri].examples.len() - 1;
+            self.save(ci);
+            self.open(Open::Example(ci, ri, ei));
         }
-    }
 
-    fn send(&mut self) {
+        /// Stops waiting for the request in front; it ends as cancelled.
+        fn cancel_send(&mut self) {
+            if let Some(at) = self.current().and_then(|o| self.sending.iter().position(|s| s.0 == o)) {
+                let (open, id, ..) = self.sending.remove(at);
+                http::cancel(id);
+                self.answer_to(open, Err("Cancelled.".into()));
+            }
+        }
+
+        fn send(&mut self) {
             let Some(open) = self.current() else { return };
             if self.start_send(open) {
                 return;
@@ -2860,7 +2876,8 @@ mod glue {
                 }
                 _ => left.push(pairs("params", &params, "Key")),
             }
-            let savable = matches!(self.current(), Some(Open::Request(..)));
+            // A draft's is kept once the draft is saved, as in Postman.
+            let savable = matches!(self.current(), Some(Open::Request(..) | Open::Draft(..)));
             let right = if r.kind.streams() {
                 stream_pane(r.kind, conn)
             } else {
@@ -3270,7 +3287,7 @@ mod glue {
                 "save-ask" => match self.current() {
                     Some(Open::Draft(i)) => {
                         let name = self.drafts.requests[i].name.clone();
-                        self.saving = Some(Saving { draft: i, name, filter: String::new(), at: None, close: false });
+                        self.saving = Some(Saving { draft: i, name, filter: String::new(), at: None, close: false, example: false });
                     }
                     Some(open) => self.commit(open),
                     None => {}
@@ -3299,7 +3316,7 @@ mod glue {
                 }
                 "save-cancel" => self.saving = None,
                 "save-do" => {
-                    let Some(Saving { draft, mut name, at: Some((ci, folder)), close, .. }) = self.saving.take() else { return };
+                    let Some(Saving { draft, mut name, at: Some((ci, folder)), close, example, .. }) = self.saving.take() else { return };
                     // Enter in the name field sends the name as typed, even within the pause after typing.
                     if !value.is_empty() {
                         name = value.to_owned();
@@ -3317,6 +3334,9 @@ mod glue {
                         }
                     }
                     self.open(saved);
+                    if example {
+                        self.keep_example();
+                    }
                     if close {
                         self.close_open(saved);
                         self.ask_next_close();
@@ -3353,18 +3373,13 @@ mod glue {
                     self.edit(|r| r.query = if r.query.trim().is_empty() { q.clone() } else { format!("{}\n\n{q}", r.query.trim_end()) });
                     self.tab = "query";
                 }
-                "save-example" => {
-                    let Some(Open::Request(ci, ri)) = self.current() else { return };
-                    let Some(Some(Ok(a))) = self.active.map(|i| &self.tabs[i].1) else { return };
-                    let r = &self.collections[ci].1.requests[ri];
-                    let name = (1..).map(|n| if n == 1 { "Example".to_owned() } else { format!("Example {n}") }).find(|n| !r.examples.iter().any(|x| x.name == *n)).unwrap_or_default();
-                    let kv = |hs: &[(String, String)]| hs.iter().map(|(k, v)| Kv::new(k, v)).collect();
-                    let x = model::Example { name, method: r.method.clone(), url: r.url.clone(), headers: r.headers.clone(), body: r.body.clone(), status: a.status, response_headers: kv(&a.headers), response: a.body.clone() };
-                    self.collections[ci].1.requests[ri].examples.push(x);
-                    let ei = self.collections[ci].1.requests[ri].examples.len() - 1;
-                    self.save(ci);
-                    self.open(Open::Example(ci, ri, ei));
-                }
+                "save-example" => match self.current() {
+                    Some(Open::Draft(i)) => {
+                        let name = self.drafts.requests[i].name.clone();
+                        self.saving = Some(Saving { draft: i, name, filter: String::new(), at: None, close: false, example: true });
+                    }
+                    _ => self.keep_example(),
+                },
                 "import" => self.import(value),
                 "collection-open" => self.open_folder(value),
                 "run-next" => self.run_next(),
@@ -3449,7 +3464,7 @@ mod glue {
                     if let Open::Draft(i) = first {
                         self.open(first);
                         let name = self.drafts.requests[i].name.clone();
-                        self.saving = Some(Saving { draft: i, name, filter: String::new(), at: None, close: true });
+                        self.saving = Some(Saving { draft: i, name, filter: String::new(), at: None, close: true, example: false });
                     } else {
                         self.commit(first);
                         self.close_open(first);
