@@ -3092,7 +3092,18 @@ mod glue {
             let line = Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., full_width: true, ..Style::default() };
             let method = Node::Label { text: x.method.clone(), style: Style { bold: true, mono: true, text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] };
             let url = Node::Form { id: "example-url".into(), fields: vec![field("url", "", &x.url)], submit: String::new(), inline: true, change: Some("example-url".into()) };
-            main.push(bx(line, vec![method, url], None, ""));
+            // As Postman's: the example's request in a new tab, to send from there.
+            let try_it = Node::Box {
+                style: Style { direction: Direction::Row, align: Some(Place::Center), gap: 6., height: Some(32.), padding_x: 14., radius: 6., background: Some(Token::Accent), text_color: Some(Token::Bg), text_size: Some(TextSize::Sm), bold: true, ..Style::default() },
+                children: vec![Node::Icon { name: "open_in_new".into(), color: Some(Token::Bg), size: Some(16.) }, label_node("Try")],
+                click: Some("example-try".into()),
+                value: String::new(),
+                copy: None,
+                tip: Some("Open this example's request in a new tab".into()),
+                keys: vec![],
+                pick: None,
+            };
+            main.push(bx(line, vec![method, url, try_it], None, ""));
             let params = Request { url: x.url.clone(), ..Request::new("") }.params();
             let on = |kv: &[Kv]| kv.iter().filter(|k| k.on).count();
             let count = |label: &str, n: usize| if n == 0 { label.to_owned() } else { format!("{label} ({n})") };
@@ -3239,6 +3250,19 @@ mod glue {
                 }
                 "collection-tab" => self.collection_tab = ["overview", "auth", "variables", "scripts"].into_iter().find(|t| *t == value).unwrap_or("overview"),
                 "new-http" => self.new_request(Kind::Http),
+                // The example's request as a new draft, with its request's auth and settings.
+                "example-try" => {
+                    let Some(Open::Example(ci, ri, ei)) = self.current() else { return };
+                    let Some((r, x)) = self.example(ci, ri, ei) else { return };
+                    let mut tried = r.clone();
+                    (tried.method, tried.url, tried.headers, tried.body) = (x.method.clone(), x.url.clone(), x.headers.clone(), x.body.clone());
+                    tried.examples.clear();
+                    tried.params_off.clear();
+                    // An example keeps no scripts, and a folder's scripts run only once it is trusted.
+                    (tried.pre_script, tried.post_script) = (String::new(), String::new());
+                    self.drafts.requests.push(tried);
+                    self.open(Open::Draft(self.drafts.requests.len() - 1));
+                }
                 "open-add" => {
                     self.drafts.requests.push(Request::new("Untitled Request"));
                     self.open(Open::Draft(self.drafts.requests.len() - 1));
