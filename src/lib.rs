@@ -291,11 +291,11 @@ mod glue {
         bx(style, vec![label_node(label)], Some(id), "")
     }
 
-    /// A small icon button by the tabs, lit while what it shows is showing.
-    fn tool(icon: &str, id: &str, tip: &str, on: bool) -> Node {
+    /// An icon button in an outline box, the height of the buttons beside it.
+    fn framed(icon: &str, id: &str, tip: &str, on: bool) -> Node {
         Node::Box {
-            style: Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Center), width: Some(28.), height: Some(28.), radius: 4., background: on.then_some(Token::Selected), hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() },
-            children: vec![Node::Icon { name: icon.into(), color: Some(if on { Token::Text } else { Token::Muted }), size: Some(16.) }],
+            style: Style { direction: Direction::Row, align: Some(Place::Center), justify: Some(Place::Center), width: Some(28.), height: Some(28.), radius: 6., border: Some(Token::Border), background: on.then_some(Token::Selected), hover: Some(Hover { background: Some(Token::SurfaceCard), text_color: None }), ..Style::default() },
+            children: vec![Node::Icon { name: icon.into(), color: Some(Token::Text), size: Some(16.) }],
             click: Some(id.into()),
             value: String::new(),
             copy: None,
@@ -2679,9 +2679,9 @@ mod glue {
             ]
             .into_iter()
             // As Postman's; the tab's dot says when there is something to save.
-            .chain(std::iter::once(Node::Button { id: "save-ask".into(), label: "Save".into(), primary: false }))
+            .chain(std::iter::once(framed("save", "save-ask", "Save", false)))
             // ponytail: no snippet for gRPC; a grpcurl line would be the one to add.
-            .chain((r.kind != Kind::Grpc).then(|| tool("code", "code-open", "Generate code", self.coding)))
+            .chain((r.kind != Kind::Grpc).then(|| framed("code", "code-open", "Generate code", self.coding)))
             .collect()));
             // gRPC's method, from the schema, under the address.
             let pool = (r.kind == Kind::Grpc).then(|| self.pools.get(&pool_key(r))).flatten();
