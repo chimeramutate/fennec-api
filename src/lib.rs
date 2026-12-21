@@ -1085,29 +1085,6 @@ mod glue {
         a.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()).unwrap_or_default()
     }
 
-    /// A file name for the body: the address's last part when it has an extension, else one from its type.
-    fn response_file(a: &Answer) -> String {
-        let last = a.url.split(['?', '#']).next().unwrap_or_default().rsplit('/').next().unwrap_or_default();
-        if last.contains('.') && !last.starts_with('.') && last.len() < 100 {
-            return last.to_owned();
-        }
-        let ext = match content_type(a).as_str() {
-            t if t.contains("json") => "json",
-            t if t.contains("html") => "html",
-            t if t.contains("xml") => "xml",
-            "image/png" => "png",
-            "image/jpeg" => "jpg",
-            "image/gif" => "gif",
-            "image/webp" => "webp",
-            "image/svg+xml" => "svg",
-            "application/pdf" => "pdf",
-            t if t.starts_with("text/") => "txt",
-            _ if a.raw.is_empty() => "txt",
-            _ => "bin",
-        };
-        format!("response.{ext}")
-    }
-
     /// A page with a `<base>` to its own address, so its relative links and styles load from there.
     fn with_base(html: &str, url: &str) -> String {
         if html.to_ascii_lowercase().contains("<base") {
@@ -2984,17 +2961,7 @@ mod glue {
             // A response that came back can be kept with its request, as Postman's Save as example does.
             let save = (savable && matches!(answer, Some(Ok(a)) if a.grpc.is_none())).then(|| framed("save", "save-example", "Save as example in the collection", false));
             // The body to a file of the user's: text as it is, other bytes as they came.
-            let keep = match answer {
-                Some(Ok(a)) if !a.body.is_empty() || !a.raw.is_empty() => Some(if a.raw.is_empty() && a.body.len() <= PASSED {
-                    Node::Save { id: "save-response".into(), label: "Save response to a file".into(), name: response_file(a), content: a.body.clone(), base64: false, icon: Some("download".into()) }
-                } else if !a.raw.is_empty() && a.raw.len() <= PASSED {
-                    Node::Save { id: "save-response".into(), label: "Save response to a file".into(), name: response_file(a), content: model::base64(&a.raw), base64: true, icon: Some("download".into()) }
-                } else {
-                    Node::text(format!("Larger than {} to save from here.", model::size(PASSED)), TextStyle::Muted)
-                }),
-                _ => None,
-            };
-            let mut right = vec![head(status, save.into_iter().chain(keep).collect())];
+            let mut right = vec![head(status, save.into_iter().collect())];
             let Some(Ok(a)) = answer else { return right };
             let kind = content_type(a);
             let page = kind.contains("html");
@@ -3035,7 +3002,7 @@ mod glue {
             if at == "preview" {
                 let bytes = if a.raw.is_empty() { a.body.as_bytes() } else { &a.raw };
                 if picture && bytes.len() > PASSED {
-                    right.push(Node::text(format!("The image is larger than {} to show here; the download button above keeps it.", model::size(PASSED)), TextStyle::Muted));
+                    right.push(Node::text(format!("The image is larger than {} to show here.", model::size(PASSED)), TextStyle::Muted));
                 } else if picture {
                     right.push(Node::Image { data: model::base64(bytes), height: Some(480.) });
                 } else {
@@ -3051,8 +3018,8 @@ mod glue {
                 return right;
             }
             if !a.raw.is_empty() {
-                let more = if page || picture { " See Preview, or" } else { "" };
-                right.push(Node::text(format!("{} of {}, not text.{more} The download button above keeps it as it came.", model::size(a.raw.len()), if kind.is_empty() { "data" } else { kind.as_str() }), TextStyle::Muted));
+                let more = if page || picture { " See Preview." } else { "" };
+                right.push(Node::text(format!("{} of {}, not text.{more}", model::size(a.raw.len()), if kind.is_empty() { "data" } else { kind.as_str() }), TextStyle::Muted));
                 return right;
             }
             if a.body.is_empty() {
@@ -3362,7 +3329,6 @@ mod glue {
                     self.edit(|r| r.query = if r.query.trim().is_empty() { q.clone() } else { format!("{}\n\n{q}", r.query.trim_end()) });
                     self.tab = "query";
                 }
-                "save-response" => self.notice = Some((format!("Saved {value}."), false)),
                 "save-example" => {
                     let Some(Open::Request(ci, ri)) = self.current() else { return };
                     let Some(Some(Ok(a))) = self.active.map(|i| &self.tabs[i].1) else { return };
