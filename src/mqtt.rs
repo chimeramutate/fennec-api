@@ -42,14 +42,27 @@ fn packet(first: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// CONNECT with a clean session, and a user and password when given.
-pub fn connect(client: &str, login: Option<(&str, &str)>, keep_alive: u16) -> Vec<u8> {
+/// The message the broker publishes for us when we go without a DISCONNECT.
+pub struct Will<'a> {
+    pub topic: &'a str,
+    pub message: &'a [u8],
+    pub qos: u8,
+    pub retain: bool,
+}
+
+/// CONNECT: a clean session or one the broker keeps, a last will and a user and password when given.
+pub fn connect(client: &str, login: Option<(&str, &str)>, keep_alive: u16, clean: bool, will: Option<&Will>) -> Vec<u8> {
     let mut body = Vec::new();
     string(b"MQTT", &mut body);
     body.push(4);
-    body.push(0x02 | login.map_or(0, |(_, p)| 0x80 | if p.is_empty() { 0 } else { 0x40 }));
+    let will_flags = will.map_or(0, |w| 0x04 | (w.qos.min(2) << 3) | if w.retain { 0x20 } else { 0 });
+    body.push(if clean { 0x02 } else { 0 } | will_flags | login.map_or(0, |(_, p)| 0x80 | if p.is_empty() { 0 } else { 0x40 }));
     body.extend_from_slice(&keep_alive.to_be_bytes());
     string(client.as_bytes(), &mut body);
+    if let Some(w) = will {
+        string(w.topic.as_bytes(), &mut body);
+        string(w.message, &mut body);
+    }
     if let Some((user, password)) = login {
         string(user.as_bytes(), &mut body);
         if !password.is_empty() {
@@ -69,13 +82,17 @@ pub fn subscribe(id: u16, filters: &[String]) -> Vec<u8> {
     packet(0x82, &body)
 }
 
-/// PUBLISH at QoS 0, kept by the broker for later subscribers when `retain`.
-// ponytail: QoS 0 out; QoS 1 and 2 publishing would add packet ids and their acks.
-pub fn publish(topic: &str, payload: &[u8], retain: bool) -> Vec<u8> {
+/// PUBLISH at a QoS, kept by the broker for later subscribers when `retain`. QoS 1 and 2 carry
+/// the packet id the broker's PUBACK, or PUBREC then PUBCOMP, answer with.
+pub fn publish(topic: &str, payload: &[u8], retain: bool, qos: u8, id: u16) -> Vec<u8> {
+    let qos = qos.min(2);
     let mut body = Vec::new();
     string(topic.as_bytes(), &mut body);
+    if qos > 0 {
+        body.extend_from_slice(&id.to_be_bytes());
+    }
     body.extend_from_slice(payload);
-    packet(0x30 | u8::from(retain), &body)
+    packet(0x30 | (qos << 1) | u8::from(retain), &body)
 }
 
 pub const PING: [u8; 2] = [0xC0, 0];
@@ -88,8 +105,12 @@ pub enum Read {
     Connected,
     /// SUBACK: whether each filter of the SUBSCRIBE was taken.
     Subscribed(Vec<bool>),
-    /// A message on a topic, and the PUBACK to send for one at QoS 1.
+    /// A message on a topic, and the PUBACK (QoS 1) or PUBREC (QoS 2) to send for it.
     Message { topic: String, payload: String, retained: bool, ack: Option<Vec<u8>> },
+    /// The broker has what we published at QoS 1 (PUBACK) or 2 (PUBCOMP): its packet id and QoS.
+    Delivered(u16, u8),
+    /// A packet to send back and nothing to show: PUBREL for a PUBREC, PUBCOMP for a PUBREL.
+    Reply(Vec<u8>),
     /// Shown as it is: its kind ("error") and text.
     Line(&'static str, String),
     Quiet,
@@ -142,12 +163,14 @@ fn read(first: u8, body: &[u8]) -> Read {
             let mut ack = None;
             if qos > 0 {
                 let Some(id) = body.get(rest..rest + 2) else { return Read::Quiet };
-                // ponytail: QoS 2 is acked as QoS 1 would be; brokers send at most what was asked, and we ask for 1.
-                ack = Some(vec![0x40, 2, id[0], id[1]]);
+                ack = Some(vec![if qos == 1 { 0x40 } else { 0x50 }, 2, id[0], id[1]]);
                 rest += 2;
             }
             Read::Message { topic: String::from_utf8_lossy(topic).into_owned(), payload: String::from_utf8_lossy(&body[rest..]).into_owned(), retained: first & 1 == 1, ack }
         }
+        4 | 7 => body.get(..2).map_or(Read::Quiet, |b| Read::Delivered(u16::from_be_bytes([b[0], b[1]]), if first >> 4 == 4 { 1 } else { 2 })),
+        5 => body.get(..2).map_or(Read::Quiet, |b| Read::Reply(vec![0x62, 2, b[0], b[1]])),
+        6 => body.get(..2).map_or(Read::Quiet, |b| Read::Reply(vec![0x70, 2, b[0], b[1]])),
         9 => Read::Subscribed(body.get(2..).unwrap_or_default().iter().map(|c| *c != 0x80).collect()),
         _ => Read::Quiet,
     }
@@ -168,11 +191,16 @@ mod tests {
 
     #[test]
     fn packets_as_the_spec_writes_them() {
-        assert_eq!(connect("c", None, 30), [0x10, 13, 0, 4, b'M', b'Q', b'T', b'T', 4, 0x02, 0, 30, 0, 1, b'c']);
-        let login = connect("c", Some(("u", "p")), 30);
+        assert_eq!(connect("c", None, 30, true, None), [0x10, 13, 0, 4, b'M', b'Q', b'T', b'T', 4, 0x02, 0, 30, 0, 1, b'c']);
+        let login = connect("c", Some(("u", "p")), 30, true, None);
         assert_eq!((login[9], &login[15..]), (0xC2, &[0, 1, b'u', 0, 1, b'p'][..]));
         assert_eq!(subscribe(1, &["a/#".into()]), [0x82, 8, 0, 1, 0, 3, b'a', b'/', b'#', 1]);
-        assert_eq!(publish("t", b"hi", true), [0x31, 5, 0, 1, b't', b'h', b'i']);
+        assert_eq!(publish("t", b"hi", true, 0, 9), [0x31, 5, 0, 1, b't', b'h', b'i']);
+        assert_eq!(publish("t", b"hi", false, 2, 9), [0x34, 7, 0, 1, b't', 0, 9, b'h', b'i']);
+        // A kept session and a will at QoS 1, retained: flags 0x2C, then the will after the client id.
+        let will = Will { topic: "w", message: b"gone", qos: 1, retain: true };
+        let c = connect("c", None, 0, false, Some(&will));
+        assert_eq!((c[9], &c[10..12], &c[15..]), (0x2C, &[0, 0][..], &[0, 1, b'w', 0, 4, b'g', b'o', b'n', b'e'][..]));
         let mut big = Vec::new();
         length(321, &mut big);
         assert_eq!(big, [0xC1, 0x02]);
@@ -188,6 +216,11 @@ mod tests {
         // A QoS 1 message, retained, with packet id 7.
         buf.extend_from_slice(&[0x33, 8, 0, 1, b't', 0, 7, b'o', b'k', b'!']);
         assert_eq!(take(&mut buf), [Read::Message { topic: "t".into(), payload: "ok!".into(), retained: true, ack: Some(vec![0x40, 2, 0, 7]) }]);
+        // Our QoS 1 and 2 publishes answered; a QoS 2 message to us gets PUBREC, its PUBREL a PUBCOMP.
+        buf.extend_from_slice(&[0x40, 2, 0, 3, 0x50, 2, 0, 4, 0x70, 2, 0, 4, 0x62, 2, 0, 8]);
+        assert_eq!(take(&mut buf), [Read::Delivered(3, 1), Read::Reply(vec![0x62, 2, 0, 4]), Read::Delivered(4, 2), Read::Reply(vec![0x70, 2, 0, 8])]);
+        buf.extend_from_slice(&[0x34, 5, 0, 1, b't', 0, 5]);
+        assert!(matches!(&take(&mut buf)[..], [Read::Message { ack: Some(a), .. }] if *a == [0x50, 2, 0, 5]));
         buf.extend_from_slice(&[0x20, 2, 0, 4, 0xD0]);
         assert_eq!(take(&mut buf), [Read::Line("error", "The broker refused the connection: the user name or password is wrong.".into())]);
         assert_eq!(buf, [0xD0]);

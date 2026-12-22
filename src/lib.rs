@@ -3,6 +3,7 @@
 //! API Client for Portix: requests kept in collections, sent through
 //! Portix's `http`, and collections imported from and exported to Postman.
 
+pub mod amqp;
 pub mod auth;
 pub mod cookies;
 pub mod curl;
@@ -138,6 +139,8 @@ mod glue {
     struct Live {
         /// Set while connected.
         id: Option<u32>,
+        /// Whether the handshake is done: an "open" line came. Till then it is connecting.
+        ready: bool,
         /// (kind, milliseconds since connecting, text), oldest first; "sent" for ours.
         lines: Vec<(String, u32, String)>,
         /// When connecting began, for the time of what we send.
@@ -146,6 +149,8 @@ mod glue {
         sio: Option<(String, u32)>,
         /// For MQTT: what the broker sent that is not a whole packet yet, and more.
         mqtt: Option<Mqtt>,
+        /// For AMQP: the session, and when we last sent, for its heartbeat.
+        amqp: Option<(crate::amqp::Session, std::time::Instant)>,
     }
 
     struct Mqtt {
@@ -155,10 +160,9 @@ mod glue {
         /// When we last sent, for the keep-alive ping.
         last: std::time::Instant,
         next_id: u16,
+        /// Seconds the broker waits on a quiet client, as CONNECT said; 0 for no pings.
+        keep_alive: u16,
     }
-
-    /// Seconds MQTT's broker waits on a quiet client; a ping goes before.
-    const KEEP_ALIVE: u16 = 30;
 
     fn b64(bytes: &[u8]) -> String {
         use base64::Engine;
@@ -177,6 +181,10 @@ mod glue {
 
         fn end(&mut self, why: &str) {
             if let Some(id) = self.id.take() {
+                // MQTT says goodbye, so the broker does not publish the last will.
+                if self.mqtt.is_some() && self.ready {
+                    let _ = streams::send(id, &b64(&crate::mqtt::DISCONNECT));
+                }
                 streams::close(id);
                 let at = self.ms();
                 self.lines.push(("close".into(), at, why.into()));
@@ -435,6 +443,7 @@ mod glue {
             chip("new-grpc", "hub", Token::Accent, "gRPC"),
             chip("new-socketio", "share", Token::Amber, "Socket.IO"),
             chip("new-mqtt", "cloud", Token::Accent, "MQTT"),
+            chip("new-amqp", "dns", Token::Amber, "RabbitMQ"),
         ];
         let (title, about) = if fresh {
             ("Send your first request", "Start a request, or bring your collections from Postman, Insomnia, Bruno or OpenAPI.")
@@ -443,7 +452,7 @@ mod glue {
         };
         let about = small(about, Token::Muted);
         let heading = bx(Style { gap: 6., align: Some(Place::Center), max_width: Some(360.), ..Style::default() }, vec![Node::Label { text: title.into(), style: Style { text_size: Some(TextSize::Sm), bold: true, text_color: Some(Token::Text), ..Style::default() }, marks: vec![] }, about], None, "");
-        let kinds = bx(Style { gap: 8., align: Some(Place::Center), ..Style::default() }, vec![small("Or start one by kind", Token::Muted), bx(Style { gap: 6., wrap: true, justify: Some(Place::Center), max_width: Some(640.), ..row.clone() }, kinds, None, "")], None, "");
+        let kinds = bx(Style { gap: 8., align: Some(Place::Center), ..Style::default() }, vec![small("Or start one by kind", Token::Muted), bx(Style { gap: 6., wrap: true, justify: Some(Place::Center), max_width: Some(760.), ..row.clone() }, kinds, None, "")], None, "");
         bx(
             Style { grow: true, full_width: true, gap: 18., align: Some(Place::Center), justify: Some(Place::Center), ..Style::default() },
             vec![
@@ -780,6 +789,7 @@ mod glue {
                     kind("new-grpc", "hub", "gRPC", Token::Accent, "gRPC"),
                     kind("new-socketio", "share", "SIO", Token::Amber, "Socket.IO"),
                     kind("new-mqtt", "cloud", "MQTT", Token::Accent, "MQTT"),
+                    kind("new-amqp", "dns", "AMQP", Token::Amber, "RabbitMQ"),
                 ]);
             }
             items.extend([item("new-collection", "folder", "Collection", None), item("env-add", "layers", "Environment", None)]);
@@ -945,15 +955,52 @@ mod glue {
     }
 
     /// The Settings tab: each setting with what it does, as Postman lists them.
+    /// A setting: its title and what it does, and the control beside them.
+    fn setting(title: &str, about: &str, control: Node) -> Node {
+        // Too narrow for both side by side, the control goes under its text rather than squeezing it.
+        let text = bx(Style { grow: true, gap: 2., min_width: Some(200.), ..Style::default() }, vec![Node::Label { text: title.into(), style: Style { text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] }, quiet(about)], None, "");
+        // 240: the floor Portix gives a one-line field.
+        let control = bx(Style { width: Some(240.), ..Style::default() }, vec![control], None, "");
+        bx(Style { direction: Direction::Row, align: Some(Place::Center), wrap: true, gap: 16., full_width: true, padding_y: 10., ..Style::default() }, vec![text, control], None, "")
+    }
+
+    fn on_off(id: &str, on: bool) -> Node {
+        Node::Choice { id: id.into(), options: vec!["On".into(), "Off".into()], selected: Some(if on { "On" } else { "Off" }.into()) }
+    }
+
+    fn qos_of(choice: &str) -> u8 {
+        choice.strip_prefix("QoS ").and_then(|q| q.parse().ok()).unwrap_or(0).min(2)
+    }
+
+    fn qos_choice(id: &str, qos: u8) -> Node {
+        Node::Select { id: id.into(), label: String::new(), options: vec!["QoS 0".into(), "QoS 1".into(), "QoS 2".into()], selected: Some(format!("QoS {}", qos.min(2))), colors: vec![], search: false }
+    }
+
+    /// MQTT's Settings tab: how it connects.
+    fn mqtt_settings_rows(m: &model::Mqtt) -> Vec<Node> {
+        let keep_alive = m.keep_alive.map_or(String::new(), |k| k.to_string());
+        let mut out = vec![
+            setting("Client ID", "How the broker knows this client. Empty: a new random one each time.", Node::Form { id: "mqtt-client".into(), fields: vec![Field { placeholder: "portix-…".into(), ..field("mqtt-client", "", &m.client_id) }], submit: String::new(), inline: true, change: Some("mqtt-client".into()) }),
+            setting("Keep alive", "Seconds between the pings that keep a quiet connection. Empty is 30; 0 sends none.", Node::Form { id: "mqtt-keep-alive".into(), fields: vec![Field { placeholder: "30".into(), ..field("mqtt-keep-alive", "", &keep_alive) }], submit: String::new(), inline: true, change: Some("mqtt-keep-alive".into()) }),
+            setting("Clean session", "Off: the broker keeps this client's subscriptions, and the QoS 1 and 2 messages it missed, for its next connection.", on_off("mqtt-clean", !m.keep_session)),
+        ];
+        if m.keep_session && m.client_id.trim().is_empty() {
+            out.push(Node::text("A kept session needs a client ID: with a random one, the next connection is a new client.", TextStyle::Error));
+        }
+        out
+    }
+
+    /// MQTT's Last Will tab: what the broker publishes should this client drop without a word.
+    fn will_rows(m: &model::Mqtt) -> Vec<Node> {
+        vec![
+            quiet("The broker publishes this for the client if the connection drops without a Disconnect, as when the network goes. Sent on connecting; no topic sends no will."),
+            live("mqtt-will", vec![Field { placeholder: "clients/portix/status".into(), ..field("will-topic", "Topic", &m.will_topic) }, Field { multiline: true, wrap: true, code: true, ..field("will-message", "Message, as text or JSON", &m.will_message) }]),
+            Node::row(vec![qos_choice("will-qos", m.will_qos), Node::Choice { id: "will-retain".into(), options: vec!["Not retained".into(), "Retained".into()], selected: Some(if m.will_retain { "Retained" } else { "Not retained" }.into()) }]),
+        ]
+    }
+
     fn settings_rows(s: &model::Settings, grpc: bool) -> Vec<Node> {
-        let item = |title: &str, about: &str, control: Node| {
-            // Too narrow for both side by side, the control goes under its text rather than squeezing it.
-            let text = bx(Style { grow: true, gap: 2., min_width: Some(200.), ..Style::default() }, vec![Node::Label { text: title.into(), style: Style { text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] }, quiet(about)], None, "");
-            // 240: the floor Portix gives a one-line field.
-            let control = bx(Style { width: Some(240.), ..Style::default() }, vec![control], None, "");
-            bx(Style { direction: Direction::Row, align: Some(Place::Center), wrap: true, gap: 16., full_width: true, padding_y: 10., ..Style::default() }, vec![text, control], None, "")
-        };
-        let on_off = |id: &str, on: bool| Node::Choice { id: id.into(), options: vec!["On".into(), "Off".into()], selected: Some(if on { "On" } else { "Off" }.into()) };
+        let item = setting;
         let input = |id: &str, value: String| one_field(id, id, &value);
         let timeout = if s.timeout_ms == 0 { String::new() } else { s.timeout_ms.to_string() };
         let about = if grpc {
@@ -984,19 +1031,31 @@ mod glue {
 
     /// What a WebSocket or event stream brought, newest first, beside the request.
     fn stream_pane(kind: Kind, live: Option<&Live>) -> Vec<Node> {
-        let connected = live.is_some_and(|l| l.id.is_some());
+        let connecting = live.is_some_and(|l| l.id.is_some() && !l.ready);
+        let connected = live.is_some_and(|l| l.id.is_some() && l.ready);
         let pill = Style { padding_x: 6., padding_y: 1., radius: 4., background: Some(if connected { Token::Accent } else { Token::SurfaceCard }), text_color: Some(if connected { Token::Bg } else { Token::Muted }), text_size: Some(TextSize::Sm), bold: true, ..Style::default() };
         let lines = live.map_or(&[][..], |l| &l.lines[..]);
-        let mut head = vec![bx(pill, vec![label_node(if connected { "Connected" } else { "Not connected" })], None, "")];
+        let state = if connected { "Connected" } else if connecting { "Connecting\u{2026}" } else { "Not connected" };
+        let mut head = vec![bx(pill, vec![label_node(state)], None, "")];
         if !lines.is_empty() {
             head.push(link("Clear", "stream-clear"));
         }
         let head = bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., ..Style::default() }, head, None, "");
+        // While the handshake goes, as a request's sending: how long so far, in the middle.
+        if lines.is_empty()
+            && connecting
+            && let Some(started) = live.and_then(|l| l.started)
+        {
+            let quiet = Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() };
+            let time = Node::Label { text: model::took_ns(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)), style: Style { text_size: Some(TextSize::Base), bold: true, ..Style::default() }, marks: vec![] };
+            return vec![head, middle(vec![Node::Label { text: "Connecting\u{2026}".into(), style: quiet, marks: vec![] }, time])];
+        }
         if lines.is_empty() {
             let hint = match kind {
                 Kind::Websocket => "Press Connect, then send messages from the Message tab. What comes back shows here.",
                 Kind::SocketIo => "Press Connect, then emit events from the Message tab. The server's events show here.",
                 Kind::Mqtt => "Press Connect to subscribe to the topics in the Message tab. Messages on them show here.",
+                Kind::Amqp => "Press Connect to consume from the queues in the Message tab. Their messages show here.",
                 _ => "Press Connect to read the server's events here as they come.",
             };
             return vec![head, Node::text(hint, TextStyle::Muted)];
@@ -1011,6 +1070,7 @@ mod glue {
                     "text" | "event" => ("\u{2193} Received", Token::Accent),
                     "binary" => ("\u{2193} Binary", Token::Accent),
                     "open" => ("Connected", Token::Muted),
+                    "ack" => ("\u{2713} Delivered", Token::Muted),
                     "close" => ("Closed", Token::Muted),
                     _ => ("Error", Token::Danger),
                 };
@@ -1020,7 +1080,7 @@ mod glue {
                 let message = Node::Label { text: shown, style: Style { grow: true, mono: true, text_size: Some(TextSize::Xs), ..Style::default() }, marks: vec![] };
                 Node::Box {
                     style: Style { direction: Direction::Row, gap: 10., padding_x: 10., padding_y: 5., full_width: true, hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() },
-                    children: vec![small(label.into(), 72., tone, false), small(format!("{}.{:03}s", at / 1000, at % 1000), 56., Token::Muted, true), message],
+                    children: vec![small(label.into(), 72., tone, false), small(model::took(*at), 64., Token::Muted, true), message],
                     click: None,
                     value: String::new(),
                     copy: Some(text.clone()),
@@ -1056,6 +1116,7 @@ mod glue {
             Kind::Grpc => return ("gRPC", None),
             Kind::SocketIo => return ("SIO", None),
             Kind::Mqtt => return ("MQTT", None),
+            Kind::Amqp => return ("AMQP", None),
             Kind::Http => {}
         }
         match r.method.as_str() {
@@ -1089,7 +1150,8 @@ mod glue {
             Kind::Websocket => &["message", "params", "headers", "auth"],
             Kind::Sse => &["params", "headers", "auth"],
             Kind::SocketIo => &["message", "params", "headers", "auth"],
-            Kind::Mqtt => &["message", "auth"],
+            Kind::Mqtt => &["message", "will", "auth", "settings"],
+            Kind::Amqp => &["message", "auth"],
             Kind::Grpc => &["message", "headers", "auth", "definition", "settings"],
         }
     }
@@ -2093,10 +2155,21 @@ mod glue {
                 use base64::Engine;
                 base64::engine::general_purpose::STANDARD.decode(b.trim()).ok()
             }).and_then(|b| String::from_utf8(b).ok()));
-            let mqtt = (r.kind == Kind::Mqtt).then(|| filters(&r.subscribe));
+            let mqtt = (r.kind == Kind::Mqtt).then(|| (filters(&r.subscribe), r.mqtt.clone()));
             if let (Some(_), Ok(w)) = (&mqtt, &mut wire) {
                 w.url = crate::mqtt::address(&w.url);
                 w.headers.clear();
+            }
+            // AMQP logs in as guest without a user, as RabbitMQ's own does on localhost.
+            let mut amqp = None;
+            if let (Kind::Amqp, Ok(w)) = (r.kind, &mut wire) {
+                // amqp://user:pass@host stands in when Basic auth gives no login.
+                let from_url = w.url.split_once("://").map_or(w.url.as_str(), |(_, r)| r).split('/').next().and_then(|h| h.rsplit_once('@')).map(|(u, _)| crate::curl::decode(&u.replace('+', "%2B")));
+                let (url, vhost) = crate::amqp::address(&w.url);
+                w.url = url;
+                w.headers.clear();
+                let (user, password) = login.as_deref().or(from_url.as_deref()).map_or(("guest", "guest"), |l| l.split_once(':').unwrap_or((l, "")));
+                amqp = Some(crate::amqp::Session::new(&vhost, user, password, filters(&r.subscribe)));
             }
             let i = match self.live.iter().position(|(o, _)| *o == open) {
                 Some(i) => i,
@@ -2107,9 +2180,13 @@ mod glue {
             };
             let l = &mut self.live[i].1;
             l.lines.clear();
+            l.ready = false;
             l.started = Some(std::time::Instant::now());
             l.sio = sio;
-            l.mqtt = mqtt.map(|filters| Mqtt { buf: Vec::new(), filters, last: std::time::Instant::now(), next_id: 1 });
+            let hello = amqp.as_ref().map(|(_, h)| h.clone());
+            l.amqp = amqp.map(|(s, _)| (s, std::time::Instant::now()));
+            let options = mqtt.as_ref().map(|(_, o)| o.clone());
+            l.mqtt = mqtt.map(|(filters, o)| Mqtt { buf: Vec::new(), filters, last: std::time::Instant::now(), next_id: 1, keep_alive: o.keep_alive() });
             let opened = wire.and_then(|w| {
                 let headers: Vec<http::Header> = w.headers.into_iter().map(|(name, value)| http::Header { name, value }).collect();
                 streams::open(&w.url, &headers)
@@ -2118,19 +2195,53 @@ mod glue {
                 Ok(id) => {
                     l.id = Some(id);
                     // CONNECT goes at once: Portix sends it as soon as the connection is up.
-                    if l.mqtt.is_some() {
-                        let mut bytes = [0u8; 4];
-                        let _ = getrandom::getrandom(&mut bytes);
-                        let client = format!("portix-{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                    if let Some(h) = &hello
+                        && let Err(e) = streams::send(id, &b64(h))
+                    {
+                        l.lines.push(("error".into(), 0, e));
+                    }
+                    if let Some(o) = &options {
+                        let client = if o.client_id.trim().is_empty() {
+                            let mut bytes = [0u8; 4];
+                            let _ = getrandom::getrandom(&mut bytes);
+                            format!("portix-{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+                        } else {
+                            o.client_id.trim().to_owned()
+                        };
                         let login = login.as_deref().map(|l| l.split_once(':').unwrap_or((l, "")));
-                        if let Err(e) = streams::send(id, &b64(&crate::mqtt::connect(&client, login, KEEP_ALIVE))) {
+                        let will = (!o.will_topic.trim().is_empty()).then(|| crate::mqtt::Will { topic: o.will_topic.trim(), message: o.will_message.as_bytes(), qos: o.will_qos, retain: o.will_retain });
+                        if let Err(e) = streams::send(id, &b64(&crate::mqtt::connect(&client, login, o.keep_alive(), !o.keep_session, will.as_ref()))) {
                             l.lines.push(("error".into(), 0, e));
                         }
                     }
                 }
                 // Before Portix 0.1.24 there are no TCP connections, and it says so in its own words.
-                Err(e) if l.mqtt.is_some() && (e.contains("may not connect") || e.contains("is not a ws://")) => l.lines.push(("error".into(), 0, "MQTT needs Portix 0.1.24 or later.".into())),
+                Err(e) if (l.mqtt.is_some() || l.amqp.is_some()) && (e.contains("may not connect") || e.contains("is not a ws://")) => {
+                    let what = if l.mqtt.is_some() { "MQTT" } else { "RabbitMQ" };
+                    l.lines.push(("error".into(), 0, format!("{what} needs Portix 0.1.24 or later.")));
+                }
                 Err(e) => l.lines.push(("error".into(), 0, e)),
+            }
+        }
+
+        /// Consumes, on the open AMQP connection, from the Message tab's queues not consumed from yet.
+        fn amqp_consume(&mut self) {
+            let Some(open) = self.current() else { return };
+            let wanted = self.request(open).map(|(_, r)| filters(&r.subscribe)).unwrap_or_default();
+            if wanted.is_empty() {
+                self.notice = Some(("Type a queue to consume from first.".into(), true));
+                return;
+            }
+            let Some((_, l)) = self.live.iter_mut().find(|(o, l)| *o == open && l.id.is_some()) else { return };
+            let (Some(id), Some((s, last))) = (l.id, l.amqp.as_mut()) else { return };
+            let bytes = s.consume(&wanted);
+            if bytes.is_empty() {
+                return;
+            }
+            *last = std::time::Instant::now();
+            if let Err(e) = streams::send(id, &b64(&bytes)) {
+                let at = l.ms();
+                l.lines.push(("error".into(), at, e));
             }
         }
 
@@ -2160,11 +2271,17 @@ mod glue {
             let (text, event) = self.request(open).map(|(_, r)| (r.body.clone(), r.event.trim().to_owned())).unwrap_or_default();
             let kind = self.request(open).map(|(_, r)| r.kind);
             let retain = self.request(open).is_some_and(|(_, r)| r.retain);
+            let qos = self.request(open).map_or(0, |(_, r)| r.qos.min(2));
+            let exchange = self.request(open).map(|(_, r)| r.exchange.trim().to_owned()).unwrap_or_default();
+            if kind == Some(Kind::Amqp) && event.is_empty() && exchange.is_empty() {
+                self.notice = Some(("Type the routing key, a queue's name for the default exchange, first.".into(), true));
+                return;
+            }
             if kind == Some(Kind::Mqtt) && event.is_empty() {
                 self.notice = Some(("Type the topic to publish on first.".into(), true));
                 return;
             }
-            if text.is_empty() && !matches!(kind, Some(Kind::SocketIo | Kind::Mqtt)) {
+            if text.is_empty() && !matches!(kind, Some(Kind::SocketIo | Kind::Mqtt | Kind::Amqp)) {
                 self.notice = Some(("Type a message to send first.".into(), true));
                 return;
             }
@@ -2174,13 +2291,32 @@ mod glue {
             };
             let at = l.ms();
             // Socket.IO's event without a name is `message`, as its `send()` makes it.
+            if l.amqp.as_ref().is_some_and(|(s, _)| !s.is_open()) {
+                self.notice = Some(("Still connecting: publish once it says Connected.".into(), true));
+                return;
+            }
             let (frame, shown) = match &mut l.sio {
+                _ if l.amqp.is_some() => {
+                    let Some((s, last)) = &mut l.amqp else { return };
+                    *last = std::time::Instant::now();
+                    let to = if exchange.is_empty() { event.clone() } else if event.is_empty() { exchange.clone() } else { format!("{exchange} \u{2192} {event}") };
+                    let shown = format!("{to}:{}", if text.trim().is_empty() { String::new() } else { format!(" {}", text.trim()) });
+                    (b64(&s.publish(&exchange, &event, text.as_bytes())), shown)
+                }
                 _ if l.mqtt.is_some() => {
-                    if let Some(m) = &mut l.mqtt {
-                        m.last = std::time::Instant::now();
+                    let Some(m) = &mut l.mqtt else { return };
+                    m.last = std::time::Instant::now();
+                    let pid = m.next_id;
+                    if qos > 0 {
+                        m.next_id = m.next_id.wrapping_add(1).max(1);
                     }
-                    let shown = format!("{event}{}:{}", if retain { " (retained)" } else { "" }, if text.trim().is_empty() { String::new() } else { format!(" {}", text.trim()) });
-                    (b64(&crate::mqtt::publish(&event, text.as_bytes(), retain)), shown)
+                    let how = match (qos, retain) {
+                        (0, false) => String::new(),
+                        (0, true) => " (retained)".into(),
+                        (q, r) => format!(" (QoS {q}{}, packet {pid})", if r { ", retained" } else { "" }),
+                    };
+                    let shown = format!("{event}{how}:{}", if text.trim().is_empty() { String::new() } else { format!(" {}", text.trim()) });
+                    (b64(&crate::mqtt::publish(&event, text.as_bytes(), retain, qos, pid)), shown)
                 }
                 Some((namespace, ack)) => {
                     let event = if event.is_empty() { "message".to_owned() } else { event };
@@ -2247,15 +2383,48 @@ mod glue {
             let mut wait = 300;
             for (_, l) in &mut self.live {
                 let Some(id) = l.id else { continue };
+                // AMQP's heartbeat: one when nothing went for half of it.
+                if let Some((s, last)) = &mut l.amqp
+                    && s.heartbeat > 0
+                    && last.elapsed().as_secs() >= u64::from(s.heartbeat) / 2
+                {
+                    *last = std::time::Instant::now();
+                    let _ = streams::send(id, &b64(&crate::amqp::Session::heartbeat_frame()));
+                }
                 // MQTT's keep-alive: a ping when nothing went for two thirds of it.
                 if let Some(q) = &mut l.mqtt
-                    && q.last.elapsed().as_secs() >= u64::from(KEEP_ALIVE) * 2 / 3
+                    && q.keep_alive > 0
+                    && q.last.elapsed().as_millis() >= u128::from(q.keep_alive) * 2000 / 3
                 {
                     q.last = std::time::Instant::now();
                     let _ = streams::send(id, &b64(&crate::mqtt::PING));
                 }
                 for m in streams::take(id, wait) {
                     let done = matches!(m.kind.as_str(), "close" | "error");
+                    if let Some((s, last)) = &mut l.amqp
+                        && matches!(m.kind.as_str(), "open" | "bytes")
+                    {
+                        use base64::Engine;
+                        let bytes = base64::engine::general_purpose::STANDARD.decode(&m.text).unwrap_or_default();
+                        let (back, events) = s.feed(&bytes);
+                        if !back.is_empty() {
+                            *last = std::time::Instant::now();
+                            let _ = streams::send(id, &b64(&back));
+                        }
+                        let mut end = false;
+                        for e in events {
+                            match e {
+                                crate::amqp::Event::Line(k, t) => l.lines.push((k.into(), m.at, t)),
+                                crate::amqp::Event::Ended => end = true,
+                            }
+                        }
+                        if end {
+                            streams::close(id);
+                            l.id = None;
+                            break;
+                        }
+                        continue;
+                    }
                     if let Some(q) = &mut l.mqtt
                         && matches!(m.kind.as_str(), "open" | "bytes")
                     {
@@ -2286,6 +2455,10 @@ mod glue {
                                         let _ = streams::send(id, &b64(&ack));
                                     }
                                     l.lines.push(("event".into(), m.at, format!("{topic}{}: {payload}", if retained { " (retained)" } else { "" })));
+                                }
+                                crate::mqtt::Read::Delivered(pid, qos) => l.lines.push(("ack".into(), m.at, format!("The broker has packet {pid} (QoS {qos})"))),
+                                crate::mqtt::Read::Reply(packet) => {
+                                    let _ = streams::send(id, &b64(&packet));
                                 }
                                 crate::mqtt::Read::Line(k, t) => {
                                     l.lines.push((k.into(), m.at, t));
@@ -2332,6 +2505,7 @@ mod glue {
                     }
                 }
                 wait = 0;
+                l.ready |= l.lines.iter().any(|(k, ..)| k == "open");
                 let over = l.lines.len().saturating_sub(LINES_MAX);
                 l.lines.drain(..over);
             }
@@ -2999,7 +3173,7 @@ mod glue {
                 main.push(Node::Steps { steps: Vec::new(), next: Some("stream-poll".into()) });
             }
             // The code snippet in a dialog, as Bruno's Generate code.
-            if let Some((c, r)) = coded.filter(|(_, r)| self.coding && !matches!(r.kind, Kind::Grpc | Kind::SocketIo | Kind::Mqtt)) {
+            if let Some((c, r)) = coded.filter(|(_, r)| self.coding && !matches!(r.kind, Kind::Grpc | Kind::SocketIo | Kind::Mqtt | Kind::Amqp)) {
                 main.push(Node::Dialog { id: "code-dialog".into(), title: "Generate code".into(), children: self.code_dialog(c, r), width: Some(880.) });
             }
             if let Some(ci) = self.dropping {
@@ -3177,15 +3351,19 @@ mod glue {
                 Kind::Grpc => Node::text("gRPC", TextStyle::Mono),
                 Kind::SocketIo => Node::text("SIO", TextStyle::Mono),
                 Kind::Mqtt => Node::text("MQTT", TextStyle::Mono),
+                Kind::Amqp => Node::text("AMQP", TextStyle::Mono),
                 Kind::Http => Node::Select { id: "method".into(), label: String::new(), options: model::METHODS.map(String::from).to_vec(), selected: Some(r.method.clone()), colors: model::METHODS.map(method_color).to_vec(), search: false },
             };
             let conn = self.current().and_then(|o| self.live.iter().find(|(l, _)| *l == o)).map(|(_, l)| l);
             let connected = conn.is_some_and(|l| l.id.is_some());
+            // Cancel while the handshake goes, as Send's does while a request goes.
+            let connected_label = if conn.is_some_and(|l| l.id.is_some() && !l.ready) { "Cancel" } else { "Disconnect" };
             let (placeholder, submit) = match r.kind {
-                Kind::Websocket => ("wss://echo.example.com", if connected { "Disconnect" } else { "Connect" }),
-                Kind::Sse => ("https://api.example.com/events", if connected { "Disconnect" } else { "Connect" }),
-                Kind::SocketIo => ("http://localhost:3000", if connected { "Disconnect" } else { "Connect" }),
-                Kind::Mqtt => ("mqtt://localhost:1883", if connected { "Disconnect" } else { "Connect" }),
+                Kind::Websocket => ("wss://echo.example.com", if connected { connected_label } else { "Connect" }),
+                Kind::Sse => ("https://api.example.com/events", if connected { connected_label } else { "Connect" }),
+                Kind::SocketIo => ("http://localhost:3000", if connected { connected_label } else { "Connect" }),
+                Kind::Mqtt => ("mqtt://localhost:1883", if connected { connected_label } else { "Connect" }),
+                Kind::Amqp => ("amqp://localhost:5672", if connected { connected_label } else { "Connect" }),
                 Kind::Grpc => ("grpc://localhost:50051", "Send"),
                 // While it goes, a plain Cancel stands where Send was, as Postman's does.
                 _ if self.current().is_some_and(|o| self.sending.iter().any(|(s, ..)| *s == o)) => ("https://api.example.com/users", "Cancel"),
@@ -3205,7 +3383,7 @@ mod glue {
             // As Postman's; the tab's dot says when there is something to save.
             .chain(std::iter::once(framed("save", "save-ask", "Save", false)))
             // ponytail: no snippet for gRPC; a grpcurl line would be the one to add.
-            .chain((!matches!(r.kind, Kind::Grpc | Kind::SocketIo | Kind::Mqtt)).then(|| framed("code", "code-open", "Generate code", self.coding)))
+            .chain((!matches!(r.kind, Kind::Grpc | Kind::SocketIo | Kind::Mqtt | Kind::Amqp)).then(|| framed("code", "code-open", "Generate code", self.coding)))
             .collect()));
             // gRPC's method, from the schema, under the address.
             let pool = (r.kind == Kind::Grpc).then(|| self.pools.get(&pool_key(r))).flatten();
@@ -3245,6 +3423,10 @@ mod glue {
                         "definition" => "Definition".into(),
                         "headers" => count("Headers", r.headers.iter().filter(|h| h.on).count()),
                         "auth" => "Auth".into(),
+                        "will" if !r.mqtt.will_topic.trim().is_empty() => "Last Will \u{2022}".into(),
+                        "will" => "Last Will".into(),
+                        "settings" if r.kind == Kind::Mqtt && (!r.mqtt.client_id.is_empty() || r.mqtt.keep_alive.is_some() || r.mqtt.keep_session) => "Settings \u{2022}".into(),
+                        "settings" if r.kind == Kind::Mqtt => "Settings".into(),
                         "settings" if !r.settings.plain() => "Settings \u{2022}".into(),
                         "settings" => "Settings".into(),
                         "scripts" if !r.pre_script.trim().is_empty() || !r.post_script.trim().is_empty() => "Scripts \u{2022}".into(),
@@ -3257,12 +3439,15 @@ mod glue {
                 })
                 .collect();
             let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] }];
+            // A message that reads as JSON gets Beautify, as a JSON body does.
+            let beautify = (r.kind != Kind::Http && r.body.trim_start().starts_with(['{', '['])).then(|| link("Beautify", "beautify"));
             match tab {
                 "auth" => {
-                    // MQTT logs in with a user name and password only.
-                    let options = if r.kind == Kind::Mqtt { [0, 1, 3].map(|i| model::AUTHS[i].to_owned()).to_vec() } else { model::AUTHS.map(String::from).to_vec() };
-                    if r.kind == Kind::Mqtt {
-                        left.push(quiet("The broker gets Basic auth's user name and password when connecting."));
+                    // MQTT and AMQP log in with a user name and password only.
+                    let broker = matches!(r.kind, Kind::Mqtt | Kind::Amqp);
+                    let options = if broker { [0, 1, 3].map(|i| model::AUTHS[i].to_owned()).to_vec() } else { model::AUTHS.map(String::from).to_vec() };
+                    if broker {
+                        left.push(quiet(if r.kind == Kind::Amqp { "The broker gets Basic auth's user name and password when connecting; without them, guest." } else { "The broker gets Basic auth's user name and password when connecting." }));
                     }
                     left.push(Node::row(vec![Node::Select { id: "auth".into(), label: "Type".into(), options, selected: Some(r.auth.label().into()), colors: vec![], search: false }]));
                     match &r.auth {
@@ -3303,13 +3488,16 @@ mod glue {
                         _ => left.push(live("body", vec![Field { multiline: true, wrap: true, code: true, ..field("body", "", &r.body) }])),
                     }
                 }
+                "settings" if r.kind == Kind::Mqtt => left.extend(mqtt_settings_rows(&r.mqtt)),
                 "settings" => left.extend(settings_rows(&r.settings, r.kind == Kind::Grpc)),
+                "will" => left.extend(will_rows(&r.mqtt)),
                 "scripts" => script_editor(&mut left, self.script_phase, "", &r.pre_script, &r.post_script),
-                "query" => left.push(live("query", vec![Field { multiline: true, wrap: true, ..field("query", "", &r.query) }])),
-                "variables" => left.push(live("variables", vec![Field { multiline: true, wrap: true, ..field("variables", "Variables, as JSON", &r.variables) }])),
+                "query" => left.push(live("query", vec![Field { multiline: true, wrap: true, code: true, ..field("query", "", &r.query) }])),
+                "variables" => left.push(live("variables", vec![Field { multiline: true, wrap: true, code: true, ..field("variables", "Variables, as JSON", &r.variables) }])),
                 "schema" => self.schema_rows(&mut left, &r.url),
                 "message" if r.kind == Kind::Grpc => {
                     left.push(live("ws-message", vec![Field { multiline: true, wrap: true, code: true, ..field("body", "", &r.body) }]));
+                    left.extend(beautify.map(|b| Node::row(vec![b])));
                     if let Some(Ok(p)) = pool.filter(|_| !r.rpc.is_empty()) {
                         if grpc::method(p, &r.rpc).is_ok_and(|m| m.is_client_streaming()) {
                             left.push(quiet("This method takes a stream: a JSON array sends each item as a message, in turn."));
@@ -3333,9 +3521,22 @@ mod glue {
                     left.push(live("ws-message", vec![subscribe]));
                     left.push(Node::row(vec![Node::Button { id: "mqtt-subscribe".into(), label: "Subscribe".into(), primary: false }, quiet(if connected { "Subscribes now, as well as on connecting." } else { "Subscribed to on connecting." })]));
                     let fields = vec![Field { placeholder: "sensors/kitchen".into(), ..field("event", "Topic", &r.event) }, Field { multiline: true, wrap: true, code: true, ..field("body", "Message, as text or JSON", &r.body) }];
-                    left.push(live("mqtt-message", fields));
+                    left.push(live("broker-message", fields));
                     let retain = Node::Choice { id: "mqtt-retain".into(), options: vec!["Not retained".into(), "Retained".into()], selected: Some(if r.retain { "Retained" } else { "Not retained" }.into()) };
-                    left.push(Node::row(vec![Node::Button { id: "ws-send".into(), label: "Publish".into(), primary: connected }, retain]));
+                    left.push(Node::row(vec![qos_choice("mqtt-qos", r.qos), retain]));
+                    left.push(Node::row(std::iter::once(Node::Button { id: "ws-send".into(), label: "Publish".into(), primary: connected }).chain(beautify).collect()));
+                }
+                "message" if r.kind == Kind::Amqp => {
+                    let queues = Field { multiline: true, placeholder: "orders".into(), ..field("subscribe", "Consume from, one queue a line", &r.subscribe) };
+                    left.push(live("ws-message", vec![queues]));
+                    left.push(Node::row(vec![Node::Button { id: "amqp-consume".into(), label: "Consume".into(), primary: false }, quiet(if connected { "Consumes now, as well as on connecting." } else { "Consumed from on connecting." })]));
+                    let fields = vec![
+                        Field { placeholder: "Empty: the default exchange".into(), ..field("exchange", "Exchange", &r.exchange) },
+                        Field { placeholder: "A queue's name, for the default exchange".into(), ..field("event", "Routing key", &r.event) },
+                        Field { multiline: true, wrap: true, code: true, ..field("body", "Message, as text or JSON", &r.body) },
+                    ];
+                    left.push(live("broker-message", fields));
+                    left.push(Node::row(std::iter::once(Node::Button { id: "ws-send".into(), label: "Publish".into(), primary: connected }).chain(beautify).collect()));
                 }
                 "message" => {
                     let sio = r.kind == Kind::SocketIo;
@@ -3344,7 +3545,7 @@ mod glue {
                         fields.insert(0, Field { placeholder: "message".into(), ..field("event", "Event", &r.event) });
                     }
                     left.push(live("ws-message", fields));
-                    left.push(Node::row(vec![Node::Button { id: "ws-send".into(), label: if sio { "Emit" } else { "Send message" }.into(), primary: connected }]));
+                    left.push(Node::row(std::iter::once(Node::Button { id: "ws-send".into(), label: if sio { "Emit" } else { "Send message" }.into(), primary: connected }).chain(beautify).collect()));
                 }
                 _ => left.push(pairs("params", &params, "Key")),
             }
@@ -3820,6 +4021,7 @@ mod glue {
                 "new-grpc" => self.new_request(Kind::Grpc),
                 "new-socketio" => self.new_request(Kind::SocketIo),
                 "new-mqtt" => self.new_request(Kind::Mqtt),
+                "new-amqp" => self.new_request(Kind::Amqp),
                 "find" => self.find = value.to_owned(),
                 "find-clear" => self.find.clear(),
                 "example-url" => self.edit_example(|x| x.url = text("url")),
@@ -4011,7 +4213,7 @@ mod glue {
                     }
                 }
                 "ws-message" => self.edit(|r| {
-                    if r.kind == Kind::Mqtt {
+                    if matches!(r.kind, Kind::Mqtt | Kind::Amqp) {
                         r.subscribe = text("subscribe");
                         return;
                     }
@@ -4020,11 +4222,25 @@ mod glue {
                         r.event = text("event");
                     }
                 }),
-                "mqtt-message" => self.edit(|r| {
+                "broker-message" => self.edit(|r| {
                     r.event = text("event");
                     r.body = text("body");
+                    if r.kind == Kind::Amqp {
+                        r.exchange = text("exchange");
+                    }
                 }),
+                "amqp-consume" => self.amqp_consume(),
                 "mqtt-retain" => self.edit(|r| r.retain = value == "Retained"),
+                "mqtt-qos" => self.edit(|r| r.qos = qos_of(value)),
+                "mqtt-client" => self.edit(|r| r.mqtt.client_id = text("mqtt-client").trim().to_owned()),
+                "mqtt-keep-alive" => self.edit(|r| r.mqtt.keep_alive = text("mqtt-keep-alive").trim().parse().ok()),
+                "mqtt-clean" => self.edit(|r| r.mqtt.keep_session = value == "Off"),
+                "mqtt-will" => self.edit(|r| {
+                    r.mqtt.will_topic = text("will-topic");
+                    r.mqtt.will_message = text("will-message");
+                }),
+                "will-qos" => self.edit(|r| r.mqtt.will_qos = qos_of(value)),
+                "will-retain" => self.edit(|r| r.mqtt.will_retain = value == "Retained"),
                 "mqtt-subscribe" => self.mqtt_subscribe(),
                 "rpc" => self.edit(|r| r.rpc = value.to_owned()),
                 "grpc-load" => {
@@ -4087,7 +4303,7 @@ mod glue {
                     let pretty = self.current().and_then(|o| self.request(o)).and_then(|(_, r)| model::beautify(&r.body));
                     match pretty {
                         Some(body) => self.edit(|r| r.body = body),
-                        None => self.notice = Some(("The body is not valid JSON.".into(), true)),
+                        None => self.notice = Some((if self.current().and_then(|o| self.request(o)).is_some_and(|(_, r)| r.kind == Kind::Http) { "The body is not valid JSON." } else { "The message is not valid JSON." }.into(), true)),
                     }
                 }
                 "body-lang" => self.edit(|r| r.body_mode = model::RAW.iter().find(|m| m.1 == value).map_or(BodyMode::Json, |m| m.0)),
@@ -4116,7 +4332,7 @@ mod glue {
                 "verify-tls" => self.edit(|r| r.settings.verify_tls = value == "On"),
                 "query" => self.edit(|r| r.query = text("query")),
                 "variables" => self.edit(|r| r.variables = text("variables")),
-                "tab" => self.tab = ["params", "body", "headers", "auth", "scripts", "query", "variables", "schema", "settings", "message", "definition"].into_iter().find(|t| *t == value).unwrap_or("params"),
+                "tab" => self.tab = ["params", "body", "headers", "auth", "scripts", "query", "variables", "schema", "settings", "message", "definition", "will"].into_iter().find(|t| *t == value).unwrap_or("params"),
                 "answer" => self.answer_tab = ["headers", "tests", "cookies", "preview"].into_iter().find(|t| *t == value).unwrap_or("body"),
                 "script-phase" => self.script_phase = if value == "Post-response" { "post" } else { "pre" },
                 // What the user types is theirs, so it is trusted as it is typed; no other script is.

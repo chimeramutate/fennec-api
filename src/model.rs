@@ -154,6 +154,45 @@ impl Collection {
     }
 }
 
+fn is_zero(n: &u8) -> bool {
+    *n == 0
+}
+
+/// How an MQTT request connects, and the message the broker sends for it should it drop.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Mqtt {
+    /// Empty: a new random one each time.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_id: String,
+    /// Seconds between the pings that keep the connection; none is 30, 0 sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_alive: Option<u16>,
+    /// The broker keeps the session, its subscriptions and the messages missed, for the next
+    /// connection with the same client id. Off connects with a clean session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_session: bool,
+    /// The last will's topic; empty sends no will.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub will_topic: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub will_message: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub will_qos: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub will_retain: bool,
+}
+
+impl Mqtt {
+    pub fn is_default(&self) -> bool {
+        *self == Mqtt::default()
+    }
+
+    /// Seconds between pings.
+    pub fn keep_alive(&self) -> u16 {
+        self.keep_alive.unwrap_or(30)
+    }
+}
+
 /// How a request is sent, as Postman's Settings tab has it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
@@ -386,9 +425,11 @@ pub enum Kind {
     SocketIo,
     /// A broker's topics: subscribed to, and published on.
     Mqtt,
+    /// RabbitMQ's AMQP 0-9-1: queues consumed from, exchanges published to.
+    Amqp,
 }
 
-pub const KINDS: [&str; 7] = ["HTTP", "GraphQL", "WebSocket", "SSE", "gRPC", "Socket.IO", "MQTT"];
+pub const KINDS: [&str; 8] = ["HTTP", "GraphQL", "WebSocket", "SSE", "gRPC", "Socket.IO", "MQTT", "RabbitMQ"];
 
 impl Kind {
     pub fn label(self) -> &'static str {
@@ -396,12 +437,12 @@ impl Kind {
     }
 
     pub fn from_label(label: &str) -> Kind {
-        [Kind::Http, Kind::Graphql, Kind::Websocket, Kind::Sse, Kind::Grpc, Kind::SocketIo, Kind::Mqtt][KINDS.iter().position(|k| *k == label).unwrap_or(0)]
+        [Kind::Http, Kind::Graphql, Kind::Websocket, Kind::Sse, Kind::Grpc, Kind::SocketIo, Kind::Mqtt, Kind::Amqp][KINDS.iter().position(|k| *k == label).unwrap_or(0)]
     }
 
     /// Opened with Connect, not sent with Send.
     pub fn streams(self) -> bool {
-        matches!(self, Kind::Websocket | Kind::Sse | Kind::SocketIo | Kind::Mqtt)
+        matches!(self, Kind::Websocket | Kind::Sse | Kind::SocketIo | Kind::Mqtt | Kind::Amqp)
     }
 }
 
@@ -459,15 +500,24 @@ pub struct Request {
     /// gRPC's method, as package.Service/Method.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rpc: String,
-    /// Socket.IO's event, or MQTT's topic, to send to.
+    /// Socket.IO's event, MQTT's topic, or AMQP's routing key, to send to.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub event: String,
-    /// MQTT's topic filters to subscribe to, one a line.
+    /// MQTT's topic filters to subscribe to, or AMQP's queues to consume from, one a line.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub subscribe: String,
     /// MQTT: the broker keeps what is published for later subscribers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retain: bool,
+    /// AMQP's exchange to publish to; empty for the default one, which routes by queue name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub exchange: String,
+    /// MQTT: the QoS to publish at, 0 to 2.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub qos: u8,
+    /// MQTT: how it connects, and its last will.
+    #[serde(default, skip_serializing_if = "Mqtt::is_default")]
+    pub mqtt: Mqtt,
     /// gRPC's schema from the text of a .proto file; none asks the server by reflection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proto: Option<String>,
@@ -519,6 +569,9 @@ impl Request {
             event: String::new(),
             subscribe: String::new(),
             retain: false,
+            exchange: String::new(),
+            qos: 0,
+            mqtt: Mqtt::default(),
             proto: None,
         }
     }
