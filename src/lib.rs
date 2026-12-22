@@ -189,6 +189,8 @@ mod glue {
         below: bool,
         /// The sidebar of collections, environments and history is hidden.
         hide_side: bool,
+        /// The sidebar's width as Portix last sent it, 240 until a drag says otherwise.
+        side_width: f32,
         /// (folder, collection), in the order shown.
         collections: Vec<(String, Collection)>,
         /// The files last read or written in each collection's folder, so a save writes only what changed.
@@ -610,9 +612,15 @@ mod glue {
         bx(Style { height: Some(1.), full_width: true, background: Some(Token::Border), ..Style::default() }, vec![], None, "")
     }
 
-    /// The sidebar's top: a + for something new and an import button. The +
-    /// shows a menu as Postman's does: Request, whose kinds open under it, Collection and Environment.
-    fn side_head(adding: bool, requesting: bool, find: &str) -> Node {
+    /// The sidebar width from which + and import fit beside the filter; narrower,
+    /// both go into a ⋯ so the line keeps one row.
+    const WIDE_HEAD: f32 = 200.;
+
+    /// The sidebar's top: the filter, then + and import (or, narrow, a ⋯ with both).
+    /// It hides by its line, dragged to the left, so it has no button for it.
+    /// The menu is as Postman's + is: Request, whose kinds open under it, Collection,
+    /// Environment and a collection folder, with Import too when it is the ⋯.
+    fn side_head(adding: bool, requesting: bool, find: &str, wide: bool) -> Node {
         let row = Style { direction: Direction::Row, align: Some(Place::Center), ..Style::default() };
         let line = Style { gap: 8., padding_x: 6., padding_y: 4., radius: 4., hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..row.clone() };
         let text = |label: &str| Node::Label { text: label.into(), style: Style { text_size: Some(TextSize::Sm), grow: true, ..Style::default() }, marks: vec![] };
@@ -630,7 +638,8 @@ mod glue {
             let indent = bx(Style { width: Some(6.), ..Style::default() }, vec![], None, "");
             bx(line.clone(), vec![indent, icon, text(label), tag], Some(id), "")
         };
-        let mut add = vec![icon_button("new-menu", "add", "New", None)];
+        let import_tip = "A collection (Postman, Insomnia, Bruno, OpenAPI) or a Postman environment";
+        let mut add = if wide { vec![icon_button("new-menu", "add", "New", None), icon_button("import", "download", "Import a collection (Postman, Insomnia, Bruno, OpenAPI) or a Postman environment", Some(Pick::Text))] } else { vec![icon_button("new-menu", "more", "New or import", None)] };
         if adding {
             let mut items = vec![item("new-request-menu", "sync_alt", "Request", Some(if requesting { "arrow_drop_up" } else { "arrow_drop_down" }))];
             if requesting {
@@ -649,20 +658,30 @@ mod glue {
                 *pick = Some(Pick::Folder);
             }
             items.push(open);
-            // It hangs from the + toward the page, as Postman's does, so the list stays in view.
-            add.push(bx(Style { padding_x: 4., padding_y: 4., absolute: true, top: Some(30.), left: Some(0.), width: Some(208.), float: true, background: Some(Token::SurfaceCard), border: Some(Token::Border), radius: 6., ..Style::default() }, items, None, ""));
+            if !wide {
+                let mut import = item("import", "download", "Import…", None);
+                if let Node::Box { pick, tip, .. } = &mut import {
+                    *pick = Some(Pick::Text);
+                    *tip = Some(import_tip.into());
+                }
+                items.push(import);
+            }
+            // It hangs from the line's left edge over the list: hung from the ⋯ it would
+            // cover the app's rail at the narrowest sidebar; this way any spill goes right.
+            add.push(bx(Style { padding_x: 4., padding_y: 4., absolute: true, top: Some(38.), left: Some(0.), width: Some(208.), float: true, background: Some(Token::SurfaceCard), border: Some(Token::Border), radius: 6., ..Style::default() }, items, None, ""));
         }
-        // The filter fills the line on the left, as Postman's does; + and import sit on the right.
+        // The filter fills the line on the left, as Postman's does; the buttons sit on the right.
         let mut filter = vec![
             Node::Icon { name: "filter_list".into(), color: Some(Token::Muted), size: Some(16.) },
-            Node::Input { id: "find".into(), value: find.into(), placeholder: "Search requests, URLs…".into(), style: Style { grow: true, min_width: Some(0.), ..Style::default() }, change: Some("find".into()), submit: None, multiline: false, bare: true },
+            Node::Input { id: "find".into(), value: find.into(), placeholder: "Search".into(), style: Style { grow: true, min_width: Some(0.), ..Style::default() }, change: Some("find".into()), submit: None, multiline: false, bare: true },
         ];
         if !find.is_empty() {
             filter.push(icon_button("find-clear", "close", "Clear (Esc)", None));
         }
-        let filter = keyed(bx(Style { grow: true, min_width: Some(120.), padding_x: 8., gap: 6., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceDark), ..row.clone() }, filter, None, ""), "escape", "find-clear");
-        let hide = icon_button("sidebar-hide", "menu_open", "Hide the sidebar", None);
-        bx(Style { gap: 4., padding_y: 4., wrap: true, full_width: true, ..row }, vec![filter, bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 4., ..Style::default() }, add, None, ""), icon_button("import", "download", "Import a collection (Postman, Insomnia, Bruno, OpenAPI) or a Postman environment", Some(Pick::Text)), hide], None, "")
+        // The input sets its text in by itself: little padding or gap here, so the
+        // placeholder fits whole down to the narrowest sidebar.
+        let filter = keyed(bx(Style { grow: true, min_width: Some(0.), padding_x: 6., gap: 0., radius: 6., border: Some(Token::Border), background: Some(Token::SurfaceDark), ..row.clone() }, filter, None, ""), "escape", "find-clear");
+        bx(Style { gap: 2., padding_y: 4., full_width: true, ..row }, [filter].into_iter().chain(add).collect(), None, "")
     }
 
     thread_local! {
@@ -670,6 +689,7 @@ mod glue {
             loaded: false,
             below: false,
             hide_side: false,
+            side_width: 240.,
             collections: Vec::new(),
             tabs: Vec::new(),
             closed: Vec::new(),
@@ -2446,7 +2466,7 @@ mod glue {
             // One column with no gaps, so the sections sit close as Postman's do.
             let terms: Vec<_> = self.find.split_whitespace().map(str::to_lowercase).collect();
             let matches = |fields: &[&str]| terms.iter().all(|term| fields.iter().any(|field| field.to_lowercase().contains(term)));
-            let mut side = vec![side_head(self.adding, self.requesting, &self.find), section("side-collections", "Collections", !self.folded[0])];
+            let mut side = vec![side_head(self.adding, self.requesting, &self.find, self.side_width >= WIDE_HEAD), section("side-collections", "Collections", !self.folded[0])];
             if self.folded[0] {
             } else if self.collections.is_empty() {
                 side.push(Node::text("No collections yet.", TextStyle::Muted));
@@ -2726,7 +2746,7 @@ mod glue {
             }
             // Its line is dragged to size the sidebar, or to shut and open it;
             // shut, a button by the line, where the hide button was, opens it.
-            Node::Split { side: if self.hide_side { vec![] } else { side }, main, toggle: Some("sidebar".into()), icon: Some("menu".into()) }
+            Node::Split { side: if self.hide_side { vec![] } else { side }, main, toggle: Some("sidebar".into()), icon: None }
         }
 
         /// Postman's Save request: a name, then the collection or folder to put it in.
@@ -3813,8 +3833,10 @@ mod glue {
                     }
                 }
                 "collection-variables" => self.edit_collection(|c| c.variables = rows()),
-                "sidebar" | "sidebar-hide" | "sidebar-toggle" => {
-                    self.hide_side = match id { "sidebar" => value == "shut", "sidebar-hide" => true, _ => !self.hide_side };
+                // Portix sends the sidebar's width as it is let go after a drag.
+                "sidebar" if value.parse::<f32>().is_ok() => self.side_width = value.parse().unwrap_or(240.),
+                "sidebar" | "sidebar-toggle" => {
+                    self.hide_side = if id == "sidebar" { value == "shut" } else { !self.hide_side };
                     let _ = storage::set(SIDEBAR, if self.hide_side { "hidden" } else { "" });
                 }
                 "response-place" => {
