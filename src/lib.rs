@@ -1130,6 +1130,20 @@ mod glue {
         }
     }
 
+    /// A kind's icon and colour, as the start page's chips have them; none for HTTP, which shows its method.
+    fn kind_icon(kind: Kind) -> Option<(&'static str, Token)> {
+        Some(match kind {
+            Kind::Http => return None,
+            Kind::Graphql => ("graphql", Token::Amber),
+            Kind::Websocket => ("cable", Token::Accent),
+            Kind::Sse => ("rss_feed", Token::Amber),
+            Kind::Grpc => ("hub", Token::Accent),
+            Kind::SocketIo => ("share", Token::Amber),
+            Kind::Mqtt => ("cloud", Token::Accent),
+            Kind::Amqp => ("dns", Token::Amber),
+        })
+    }
+
     /// An HTTP method's own colour, as Postman and Bruno give each one.
     fn method_color(method: &str) -> Token {
         match method {
@@ -1746,6 +1760,8 @@ mod glue {
         /// What a tab shows as its title; empty when what it showed is gone.
         fn tab_label(&self, o: Open) -> String {
             match (&o, self.request(o)) {
+                // A kind other than HTTP shows as its icon; HTTP's method stays, as it says more.
+                (_, Some((_, r))) if r.kind != Kind::Http => r.name.clone(),
                 (_, Some((_, r))) => format!("{}  {}", tag(r).0, r.name),
                 (Open::Settings(ci), _) => self.collections.get(*ci).map_or(String::new(), |(_, c)| c.name.clone()),
                 (Open::Example(ci, ri, ei), _) => self.example(*ci, *ri, *ei).map_or(String::new(), |(r, x)| format!("{}  {}", tag(r).0, x.name)),
@@ -3117,12 +3133,12 @@ mod glue {
                     .tabs
                     .iter()
                     .enumerate()
-                    .map(|(i, (o, _))| Tab {
-                        id: i.to_string(),
-                        label: self.tab_label(*o),
+                    .map(|(i, (o, _))| {
+                        let (icon, icon_color) = self.request(*o).and_then(|(_, r)| kind_icon(r.kind)).map_or((String::new(), None), |(n, t)| (n.to_owned(), Some(t)));
+                        Tab { id: i.to_string(), label: self.tab_label(*o), icon, icon_color }
                     })
                     .collect();
-                let closed = self.closed.iter().enumerate().map(|(i, (_, label))| Tab { id: i.to_string(), label: label.clone() }).collect();
+                let closed = self.closed.iter().enumerate().map(|(i, (_, label))| Tab { id: i.to_string(), label: label.clone(), ..Tab::default() }).collect();
                 let dirty = self.tabs.iter().enumerate().filter(|(_, (o, _))| self.marked(*o)).map(|(i, _)| i.to_string()).collect();
                 let menu = ["Close", "Close others", "Close to the right", "Close all", "Force close", "Force close all"].map(String::from).to_vec();
                 let tabs = Node::Tabs { id: "open".into(), tabs, selected: self.active.map(|i| i.to_string()), closable: true, add: Some("New HTTP request".into()), menu, find: true, closed, dirty };
@@ -3436,6 +3452,7 @@ mod glue {
                         "message" => "Message".into(),
                         _ => "Variables".into(),
                     },
+                    ..Tab::default()
                 })
                 .collect();
             let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] }];
@@ -3656,20 +3673,20 @@ mod glue {
             let kind = content_type(a);
             let page = kind.contains("html");
             let picture = kind.starts_with("image/");
-            let mut tabs = vec![Tab { id: "body".into(), label: "Body".into() }];
+            let mut tabs = vec![Tab { id: "body".into(), label: "Body".into(), ..Tab::default() }];
             if page || picture {
-                tabs.push(Tab { id: "preview".into(), label: "Preview".into() });
+                tabs.push(Tab { id: "preview".into(), label: "Preview".into(), ..Tab::default() });
             }
-            tabs.push(Tab { id: "headers".into(), label: format!("Headers ({})", a.headers.len()) });
+            tabs.push(Tab { id: "headers".into(), label: format!("Headers ({})", a.headers.len()), ..Tab::default() });
             let scripted = !a.tests.is_empty();
             if scripted {
                 let passed = a.tests.iter().filter(|t| t.passed).count();
-                tabs.push(Tab { id: "tests".into(), label: format!("Tests ({passed}/{})", a.tests.len()) });
+                tabs.push(Tab { id: "tests".into(), label: format!("Tests ({passed}/{})", a.tests.len()), ..Tab::default() });
             }
             // The jar's cookies for the site the answer came from.
             let site = cookies::parts(&a.url).filter(|_| a.grpc.is_none()).map(|_| cookies::for_host(&self.jar, &a.url));
             if let Some(kept) = &site {
-                tabs.push(Tab { id: "cookies".into(), label: format!("Cookies ({})", kept.len()) });
+                tabs.push(Tab { id: "cookies".into(), label: format!("Cookies ({})", kept.len()), ..Tab::default() });
             }
             let at = match self.answer_tab {
                 "tests" if !scripted => "body",
@@ -3799,9 +3816,9 @@ mod glue {
             let count = |label: &str, n: usize| if n == 0 { label.to_owned() } else { format!("{label} ({n})") };
             let tab = if matches!(self.tab, "headers" | "body") { self.tab } else { "params" };
             let tabs = vec![
-                Tab { id: "params".into(), label: count("Params", on(&params)) },
-                Tab { id: "headers".into(), label: count("Headers", on(&x.headers)) },
-                Tab { id: "body".into(), label: if x.body.is_empty() { "Body".into() } else { "Body \u{2022}".into() } },
+                Tab { id: "params".into(), label: count("Params", on(&params)), ..Tab::default() },
+                Tab { id: "headers".into(), label: count("Headers", on(&x.headers)), ..Tab::default() },
+                Tab { id: "body".into(), label: if x.body.is_empty() { "Body".into() } else { "Body \u{2022}".into() }, ..Tab::default() },
             ];
             let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] }];
             left.push(match tab {
@@ -3837,7 +3854,7 @@ mod glue {
             let head = Style { direction: Direction::Row, align: Some(Place::Center), gap: 10., ..Style::default() };
             let mut right = vec![bx(head, vec![Node::text("Response", TextStyle::Title), bx(Style::default(), status, None, "")], None, "")];
             let at = if self.answer_tab == "headers" { "headers" } else { "body" };
-            let tabs = vec![Tab { id: "body".into(), label: "Body".into() }, Tab { id: "headers".into(), label: count("Headers", on(&x.response_headers)) }];
+            let tabs = vec![Tab { id: "body".into(), label: "Body".into(), ..Tab::default() }, Tab { id: "headers".into(), label: count("Headers", on(&x.response_headers)), ..Tab::default() }];
             right.push(Node::Tabs { id: "answer".into(), tabs, selected: Some(at.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] });
             right.push(if at == "headers" {
                 pairs("example-response-headers", &x.response_headers, "Key")
@@ -3856,7 +3873,7 @@ mod glue {
         }
 
         fn settings_page(&self, main: &mut Vec<Node>, c: &Collection) {
-            let tab = |id: &str, label: &str| Tab { id: id.into(), label: label.into() };
+            let tab = |id: &str, label: &str| Tab { id: id.into(), label: label.into(), ..Tab::default() };
             let tabs = vec![tab("overview", "Overview"), tab("auth", "Authorization"), tab("variables", "Variables"), tab("scripts", "Scripts")];
             main.push(Node::Tabs { id: "collection-tab".into(), tabs, selected: Some(self.collection_tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] });
             match self.collection_tab {
