@@ -4,6 +4,7 @@
 //! Portix's `http`, and collections imported from and exported to Postman.
 
 pub mod amqp;
+pub mod kafka;
 pub mod auth;
 pub mod cookies;
 pub mod curl;
@@ -151,6 +152,7 @@ mod glue {
         mqtt: Option<Mqtt>,
         /// For AMQP: the session, and when we last sent, for its heartbeat.
         amqp: Option<(crate::amqp::Session, std::time::Instant)>,
+        kafka: Option<crate::kafka::Session>,
     }
 
     struct Mqtt {
@@ -444,6 +446,7 @@ mod glue {
             chip("new-socketio", "share", Token::Amber, "Socket.IO"),
             chip("new-mqtt", "cloud", Token::Accent, "MQTT"),
             chip("new-amqp", "dns", Token::Amber, "RabbitMQ"),
+            chip("new-kafka", "layers", Token::Accent, "Kafka"),
         ];
         let (title, about) = if fresh {
             ("Send your first request", "Start a request, or bring your collections from Postman, Insomnia, Bruno or OpenAPI.")
@@ -790,6 +793,7 @@ mod glue {
                     kind("new-socketio", "share", "SIO", Token::Amber, "Socket.IO"),
                     kind("new-mqtt", "cloud", "MQTT", Token::Accent, "MQTT"),
                     kind("new-amqp", "dns", "AMQP", Token::Amber, "RabbitMQ"),
+                    kind("new-kafka", "layers", "KAFKA", Token::Accent, "Kafka"),
                 ]);
             }
             items.extend([item("new-collection", "folder", "Collection", None), item("env-add", "layers", "Environment", None)]);
@@ -1056,6 +1060,7 @@ mod glue {
                 Kind::SocketIo => "Press Connect, then emit events from the Message tab. The server's events show here.",
                 Kind::Mqtt => "Press Connect to subscribe to the topics in the Message tab. Messages on them show here.",
                 Kind::Amqp => "Press Connect to consume from the queues in the Message tab. Their messages show here.",
+                Kind::Kafka => "Press Connect to consume from the topics in the Message tab. Their records show here.",
                 _ => "Press Connect to read the server's events here as they come.",
             };
             return vec![head, Node::text(hint, TextStyle::Muted)];
@@ -1117,6 +1122,7 @@ mod glue {
             Kind::SocketIo => return ("SIO", None),
             Kind::Mqtt => return ("MQTT", None),
             Kind::Amqp => return ("AMQP", None),
+            Kind::Kafka => return ("KAFKA", None),
             Kind::Http => {}
         }
         match r.method.as_str() {
@@ -1141,6 +1147,7 @@ mod glue {
             Kind::SocketIo => ("share", Token::Amber),
             Kind::Mqtt => ("cloud", Token::Accent),
             Kind::Amqp => ("dns", Token::Amber),
+            Kind::Kafka => ("layers", Token::Accent),
         })
     }
 
@@ -1166,6 +1173,7 @@ mod glue {
             Kind::SocketIo => &["message", "params", "headers", "auth"],
             Kind::Mqtt => &["message", "will", "auth", "settings"],
             Kind::Amqp => &["message", "auth"],
+            Kind::Kafka => &["message", "headers", "auth"],
             Kind::Grpc => &["message", "headers", "auth", "definition", "settings"],
         }
     }
@@ -2169,6 +2177,10 @@ mod glue {
                 return;
             }
             let Some((c, r)) = self.request(open) else { return };
+            if r.url.trim().is_empty() {
+                self.notice = Some(("Type the address to connect to first.".into(), true));
+                return;
+            }
             let mut wire = r.wire(&c.resolved(self.env()));
             let sio = (r.kind == Kind::SocketIo).then(|| {
                 let (url, namespace) = wire.as_ref().map_or_else(|_| Default::default(), |w| crate::socketio::address(&w.url));
@@ -2198,6 +2210,14 @@ mod glue {
                 let (user, password) = login.as_deref().or(from_url.as_deref()).map_or(("guest", "guest"), |l| l.split_once(':').unwrap_or((l, "")));
                 amqp = Some(crate::amqp::Session::new(&vhost, user, password, filters(&r.subscribe)));
             }
+            // Kafka logs in by SASL PLAIN only with a user; most local brokers take none.
+            let mut kafka = None;
+            if let (Kind::Kafka, Ok(w)) = (r.kind, &mut wire) {
+                w.url = crate::kafka::address(&w.url);
+                w.headers.clear();
+                let login = login.as_deref().map(|l| l.split_once(':').unwrap_or((l, ""))).map(|(u, p)| (u.to_owned(), p.to_owned()));
+                kafka = Some(crate::kafka::Session::new(login, filters(&r.subscribe), r.kafka.from_start));
+            }
             let i = match self.live.iter().position(|(o, _)| *o == open) {
                 Some(i) => i,
                 None => {
@@ -2210,8 +2230,9 @@ mod glue {
             l.ready = false;
             l.started = Some(std::time::Instant::now());
             l.sio = sio;
-            let hello = amqp.as_ref().map(|(_, h)| h.clone());
+            let hello = amqp.as_ref().map(|(_, h)| h.clone()).or_else(|| kafka.as_ref().map(|(_, h)| h.clone()));
             l.amqp = amqp.map(|(s, _)| (s, std::time::Instant::now()));
+            l.kafka = kafka.map(|(s, _)| s);
             let options = mqtt.as_ref().map(|(_, o)| o.clone());
             l.mqtt = mqtt.map(|(filters, o)| Mqtt { buf: Vec::new(), filters, last: std::time::Instant::now(), next_id: 1, keep_alive: o.keep_alive() });
             let opened = wire.and_then(|w| {
@@ -2243,8 +2264,8 @@ mod glue {
                     }
                 }
                 // Before Portix 0.1.24 there are no TCP connections, and it says so in its own words.
-                Err(e) if (l.mqtt.is_some() || l.amqp.is_some()) && (e.contains("may not connect") || e.contains("is not a ws://")) => {
-                    let what = if l.mqtt.is_some() { "MQTT" } else { "RabbitMQ" };
+                Err(e) if (l.mqtt.is_some() || l.amqp.is_some() || l.kafka.is_some()) && (e.contains("may not connect") || e.contains("is not a ws://")) => {
+                    let what = if l.mqtt.is_some() { "MQTT" } else if l.kafka.is_some() { "Kafka" } else { "RabbitMQ" };
                     l.lines.push(("error".into(), 0, format!("{what} needs Portix 0.1.24 or later.")));
                 }
                 Err(e) => l.lines.push(("error".into(), 0, e)),
@@ -2267,6 +2288,26 @@ mod glue {
             }
             *last = std::time::Instant::now();
             if let Err(e) = streams::send(id, &b64(&bytes)) {
+                let at = l.ms();
+                l.lines.push(("error".into(), at, e));
+            }
+        }
+
+        /// Consumes, on the open Kafka connection, from the Message tab's topics not consumed from yet.
+        fn kafka_consume(&mut self) {
+            let Some(open) = self.current() else { return };
+            let (wanted, from_start) = self.request(open).map(|(_, r)| (filters(&r.subscribe), r.kafka.from_start)).unwrap_or_default();
+            if wanted.is_empty() {
+                self.notice = Some(("Type a topic to consume from first.".into(), true));
+                return;
+            }
+            let Some((_, l)) = self.live.iter_mut().find(|(o, l)| *o == open && l.id.is_some()) else { return };
+            let (Some(id), Some(s)) = (l.id, l.kafka.as_mut()) else { return };
+            s.from_start = from_start;
+            let bytes = s.consume(&wanted);
+            if !bytes.is_empty()
+                && let Err(e) = streams::send(id, &b64(&bytes))
+            {
                 let at = l.ms();
                 l.lines.push(("error".into(), at, e));
             }
@@ -2300,6 +2341,21 @@ mod glue {
             let retain = self.request(open).is_some_and(|(_, r)| r.retain);
             let qos = self.request(open).map_or(0, |(_, r)| r.qos.min(2));
             let exchange = self.request(open).map(|(_, r)| r.exchange.trim().to_owned()).unwrap_or_default();
+            let record = self.request(open).map(|(_, r)| (r.kafka.clone(), r.headers.iter().filter(|h| h.on && !h.key.is_empty()).map(|h| (h.key.clone(), h.value.clone())).collect::<Vec<_>>()));
+            if kind == Some(Kind::Kafka) && event.is_empty() {
+                self.notice = Some(("Type the topic to produce to first.".into(), true));
+                return;
+            }
+            let partition = match record.as_ref().map(|(k, _)| k.partition.trim()).filter(|p| !p.is_empty()) {
+                None => None,
+                Some(p) => match p.parse::<i32>() {
+                    Ok(n) if n >= 0 => Some(n),
+                    _ => {
+                        self.notice = Some(("The partition is a number from 0, or empty to pick one.".into(), true));
+                        return;
+                    }
+                },
+            };
             if kind == Some(Kind::Amqp) && event.is_empty() && exchange.is_empty() {
                 self.notice = Some(("Type the routing key, a queue's name for the default exchange, first.".into(), true));
                 return;
@@ -2308,7 +2364,7 @@ mod glue {
                 self.notice = Some(("Type the topic to publish on first.".into(), true));
                 return;
             }
-            if text.is_empty() && !matches!(kind, Some(Kind::SocketIo | Kind::Mqtt | Kind::Amqp)) {
+            if text.is_empty() && !matches!(kind, Some(Kind::SocketIo | Kind::Mqtt | Kind::Amqp | Kind::Kafka)) {
                 self.notice = Some(("Type a message to send first.".into(), true));
                 return;
             }
@@ -2318,11 +2374,22 @@ mod glue {
             };
             let at = l.ms();
             // Socket.IO's event without a name is `message`, as its `send()` makes it.
-            if l.amqp.as_ref().is_some_and(|(s, _)| !s.is_open()) {
-                self.notice = Some(("Still connecting: publish once it says Connected.".into(), true));
+            if l.amqp.as_ref().is_some_and(|(s, _)| !s.is_open()) || l.kafka.as_ref().is_some_and(|s| !s.is_open()) {
+                self.notice = Some((format!("Still connecting: {} once it says Connected.", if l.kafka.is_some() { "produce" } else { "publish" }), true));
                 return;
             }
             let (frame, shown) = match &mut l.sio {
+                _ if l.kafka.is_some() => {
+                    let Some(s) = &mut l.kafka else { return };
+                    let (k, headers) = record.unwrap_or_default();
+                    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+                    let key = (!k.key.is_empty()).then_some(k.key.as_bytes());
+                    let bytes = s.produce(&event, key, partition, text.as_bytes(), &headers, !k.no_acks, now_ms);
+                    let to = partition.map_or(event.clone(), |p| format!("{event}/{p}"));
+                    let key = if k.key.is_empty() { String::new() } else { format!(" key {}", k.key) };
+                    let acks = if k.no_acks { " (no acks)" } else { "" };
+                    (b64(&bytes), format!("{to}{key}{acks}:{}", if text.trim().is_empty() { String::new() } else { format!(" {}", text.trim()) }))
+                }
                 _ if l.amqp.is_some() => {
                     let Some((s, last)) = &mut l.amqp else { return };
                     *last = std::time::Instant::now();
@@ -2426,8 +2493,38 @@ mod glue {
                     q.last = std::time::Instant::now();
                     let _ = streams::send(id, &b64(&crate::mqtt::PING));
                 }
+                // Kafka's topics asked for again once a new one has its leader.
+                if let Some(s) = &mut l.kafka {
+                    let due = s.tick();
+                    if !due.is_empty() {
+                        let _ = streams::send(id, &b64(&due));
+                    }
+                }
                 for m in streams::take(id, wait) {
                     let done = matches!(m.kind.as_str(), "close" | "error");
+                    if let Some(s) = &mut l.kafka
+                        && matches!(m.kind.as_str(), "open" | "bytes")
+                    {
+                        use base64::Engine;
+                        let bytes = base64::engine::general_purpose::STANDARD.decode(&m.text).unwrap_or_default();
+                        let (back, events) = s.feed(&bytes);
+                        if !back.is_empty() {
+                            let _ = streams::send(id, &b64(&back));
+                        }
+                        let mut end = false;
+                        for e in events {
+                            match e {
+                                crate::kafka::Event::Line(k, t) => l.lines.push((k.into(), m.at, t)),
+                                crate::kafka::Event::Ended => end = true,
+                            }
+                        }
+                        if end {
+                            streams::close(id);
+                            l.id = None;
+                            break;
+                        }
+                        continue;
+                    }
                     if let Some((s, last)) = &mut l.amqp
                         && matches!(m.kind.as_str(), "open" | "bytes")
                     {
@@ -3197,7 +3294,7 @@ mod glue {
                 main.push(Node::Steps { steps: Vec::new(), next: Some("stream-poll".into()) });
             }
             // The code snippet in a dialog, as Bruno's Generate code.
-            if let Some((c, r)) = coded.filter(|(_, r)| self.coding && !matches!(r.kind, Kind::Grpc | Kind::SocketIo | Kind::Mqtt | Kind::Amqp)) {
+            if let Some((c, r)) = coded.filter(|(_, r)| self.coding && !matches!(r.kind, Kind::Grpc | Kind::SocketIo | Kind::Mqtt | Kind::Amqp | Kind::Kafka)) {
                 main.push(Node::Dialog { id: "code-dialog".into(), title: "Generate code".into(), children: self.code_dialog(c, r), width: Some(880.) });
             }
             if let Some(ci) = self.dropping {
@@ -3376,6 +3473,7 @@ mod glue {
                 Kind::SocketIo => Node::text("SIO", TextStyle::Mono),
                 Kind::Mqtt => Node::text("MQTT", TextStyle::Mono),
                 Kind::Amqp => Node::text("AMQP", TextStyle::Mono),
+                Kind::Kafka => Node::text("KAFKA", TextStyle::Mono),
                 Kind::Http => Node::Select { id: "method".into(), label: String::new(), options: model::METHODS.map(String::from).to_vec(), selected: Some(r.method.clone()), colors: model::METHODS.map(method_color).to_vec(), search: false },
             };
             let conn = self.current().and_then(|o| self.live.iter().find(|(l, _)| *l == o)).map(|(_, l)| l);
@@ -3388,6 +3486,7 @@ mod glue {
                 Kind::SocketIo => ("http://localhost:3000", if connected { connected_label } else { "Connect" }),
                 Kind::Mqtt => ("mqtt://localhost:1883", if connected { connected_label } else { "Connect" }),
                 Kind::Amqp => ("amqp://localhost:5672", if connected { connected_label } else { "Connect" }),
+                Kind::Kafka => ("kafka://localhost:9092", if connected { connected_label } else { "Connect" }),
                 Kind::Grpc => ("grpc://localhost:50051", "Send"),
                 // While it goes, a plain Cancel stands where Send was, as Postman's does.
                 _ if self.current().is_some_and(|o| self.sending.iter().any(|(s, ..)| *s == o)) => ("https://api.example.com/users", "Cancel"),
@@ -3407,7 +3506,7 @@ mod glue {
             // As Postman's; the tab's dot says when there is something to save.
             .chain(std::iter::once(framed("save", "save-ask", "Save", false)))
             // ponytail: no snippet for gRPC; a grpcurl line would be the one to add.
-            .chain((!matches!(r.kind, Kind::Grpc | Kind::SocketIo | Kind::Mqtt | Kind::Amqp)).then(|| framed("code", "code-open", "Generate code", self.coding)))
+            .chain((!matches!(r.kind, Kind::Grpc | Kind::SocketIo | Kind::Mqtt | Kind::Amqp | Kind::Kafka)).then(|| framed("code", "code-open", "Generate code", self.coding)))
             .collect()));
             // gRPC's method, from the schema, under the address.
             let pool = (r.kind == Kind::Grpc).then(|| self.pools.get(&pool_key(r))).flatten();
@@ -3469,10 +3568,14 @@ mod glue {
             match tab {
                 "auth" => {
                     // MQTT and AMQP log in with a user name and password only.
-                    let broker = matches!(r.kind, Kind::Mqtt | Kind::Amqp);
+                    let broker = matches!(r.kind, Kind::Mqtt | Kind::Amqp | Kind::Kafka);
                     let options = if broker { [0, 1, 3].map(|i| model::AUTHS[i].to_owned()).to_vec() } else { model::AUTHS.map(String::from).to_vec() };
                     if broker {
-                        left.push(quiet(if r.kind == Kind::Amqp { "The broker gets Basic auth's user name and password when connecting; without them, guest." } else { "The broker gets Basic auth's user name and password when connecting." }));
+                        left.push(quiet(match r.kind {
+                            Kind::Amqp => "The broker gets Basic auth's user name and password when connecting; without them, guest.",
+                            Kind::Kafka => "The broker gets Basic auth's user name and password by SASL PLAIN when connecting; without them, no login.",
+                            _ => "The broker gets Basic auth's user name and password when connecting.",
+                        }));
                     }
                     left.push(Node::row(vec![Node::Select { id: "auth".into(), label: "Type".into(), options, selected: Some(r.auth.label().into()), colors: vec![], search: false }]));
                     match &r.auth {
@@ -3480,7 +3583,12 @@ mod glue {
                         a => auth_fields(&mut left, "auth-edit", a),
                     }
                 }
-                "headers" => left.push(pairs("headers", &r.headers, "Key")),
+                "headers" => {
+                    if r.kind == Kind::Kafka {
+                        left.push(quiet("Sent as each produced record's headers."));
+                    }
+                    left.push(pairs("headers", &r.headers, "Key"));
+                }
                 "body" => {
                     // As Postman picks it: a radio per kind, side by side.
                     let options = BODY_CHOICES.map(String::from).to_vec();
@@ -3562,6 +3670,22 @@ mod glue {
                     ];
                     left.push(live("broker-message", fields));
                     left.push(Node::row(std::iter::once(Node::Button { id: "ws-send".into(), label: "Publish".into(), primary: connected }).chain(beautify).collect()));
+                }
+                "message" if r.kind == Kind::Kafka => {
+                    let topics = Field { multiline: true, placeholder: "orders".into(), ..field("subscribe", "Consume from, one topic a line", &r.subscribe) };
+                    left.push(live("ws-message", vec![topics]));
+                    let from = Node::Choice { id: "kafka-from".into(), options: vec!["From now on".into(), "From the start".into()], selected: Some(if r.kafka.from_start { "From the start" } else { "From now on" }.into()) };
+                    left.push(Node::row(vec![Node::Button { id: "kafka-consume".into(), label: "Consume".into(), primary: false }, from, quiet(if connected { "Consumes now, as well as on connecting." } else { "Consumed from on connecting." })]));
+                    let fields = vec![
+                        Field { placeholder: "orders".into(), ..field("event", "Topic", &r.event) },
+                        Field { placeholder: "user-42".into(), ..field("kafka-key", "Key, empty for none", &r.kafka.key) },
+                        Field { placeholder: "0".into(), ..field("kafka-partition", "Partition, empty to pick one", &r.kafka.partition) },
+                        Field { multiline: true, wrap: true, code: true, ..field("body", "Value, as text or JSON", &r.body) },
+                    ];
+                    left.push(live("broker-message", fields));
+                    let acks = Node::Choice { id: "kafka-acks".into(), options: vec!["Wait for acks".into(), "No acks".into()], selected: Some(if r.kafka.no_acks { "No acks" } else { "Wait for acks" }.into()) };
+                    left.push(Node::row(vec![acks]));
+                    left.push(Node::row(std::iter::once(Node::Button { id: "ws-send".into(), label: "Produce".into(), primary: connected }).chain(beautify).collect()));
                 }
                 "message" => {
                     let sio = r.kind == Kind::SocketIo;
@@ -4047,6 +4171,7 @@ mod glue {
                 "new-socketio" => self.new_request(Kind::SocketIo),
                 "new-mqtt" => self.new_request(Kind::Mqtt),
                 "new-amqp" => self.new_request(Kind::Amqp),
+                "new-kafka" => self.new_request(Kind::Kafka),
                 "find" => self.find = value.to_owned(),
                 "find-clear" => self.find.clear(),
                 "example-url" => self.edit_example(|x| x.url = text("url")),
@@ -4238,7 +4363,7 @@ mod glue {
                     }
                 }
                 "ws-message" => self.edit(|r| {
-                    if matches!(r.kind, Kind::Mqtt | Kind::Amqp) {
+                    if matches!(r.kind, Kind::Mqtt | Kind::Amqp | Kind::Kafka) {
                         r.subscribe = text("subscribe");
                         return;
                     }
@@ -4253,8 +4378,15 @@ mod glue {
                     if r.kind == Kind::Amqp {
                         r.exchange = text("exchange");
                     }
+                    if r.kind == Kind::Kafka {
+                        r.kafka.key = text("kafka-key");
+                        r.kafka.partition = text("kafka-partition").trim().to_owned();
+                    }
                 }),
                 "amqp-consume" => self.amqp_consume(),
+                "kafka-consume" => self.kafka_consume(),
+                "kafka-acks" => self.edit(|r| r.kafka.no_acks = value == "No acks"),
+                "kafka-from" => self.edit(|r| r.kafka.from_start = value == "From the start"),
                 "mqtt-retain" => self.edit(|r| r.retain = value == "Retained"),
                 "mqtt-qos" => self.edit(|r| r.qos = qos_of(value)),
                 "mqtt-client" => self.edit(|r| r.mqtt.client_id = text("mqtt-client").trim().to_owned()),
