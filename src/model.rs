@@ -381,9 +381,14 @@ pub enum Kind {
     Sse,
     /// Messages as JSON, by a schema from server reflection or a .proto file.
     Grpc,
+    /// Socket.IO's named events, over a WebSocket.
+    #[serde(rename = "socketio")]
+    SocketIo,
+    /// A broker's topics: subscribed to, and published on.
+    Mqtt,
 }
 
-pub const KINDS: [&str; 5] = ["HTTP", "GraphQL", "WebSocket", "SSE", "gRPC"];
+pub const KINDS: [&str; 7] = ["HTTP", "GraphQL", "WebSocket", "SSE", "gRPC", "Socket.IO", "MQTT"];
 
 impl Kind {
     pub fn label(self) -> &'static str {
@@ -391,12 +396,12 @@ impl Kind {
     }
 
     pub fn from_label(label: &str) -> Kind {
-        [Kind::Http, Kind::Graphql, Kind::Websocket, Kind::Sse, Kind::Grpc][KINDS.iter().position(|k| *k == label).unwrap_or(0)]
+        [Kind::Http, Kind::Graphql, Kind::Websocket, Kind::Sse, Kind::Grpc, Kind::SocketIo, Kind::Mqtt][KINDS.iter().position(|k| *k == label).unwrap_or(0)]
     }
 
     /// Opened with Connect, not sent with Send.
     pub fn streams(self) -> bool {
-        matches!(self, Kind::Websocket | Kind::Sse)
+        matches!(self, Kind::Websocket | Kind::Sse | Kind::SocketIo | Kind::Mqtt)
     }
 }
 
@@ -454,6 +459,15 @@ pub struct Request {
     /// gRPC's method, as package.Service/Method.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rpc: String,
+    /// Socket.IO's event, or MQTT's topic, to send to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub event: String,
+    /// MQTT's topic filters to subscribe to, one a line.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subscribe: String,
+    /// MQTT: the broker keeps what is published for later subscribers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retain: bool,
     /// gRPC's schema from the text of a .proto file; none asks the server by reflection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proto: Option<String>,
@@ -502,6 +516,9 @@ impl Request {
             post_script: String::new(),
             examples: Vec::new(),
             rpc: String::new(),
+            event: String::new(),
+            subscribe: String::new(),
+            retain: false,
             proto: None,
         }
     }
