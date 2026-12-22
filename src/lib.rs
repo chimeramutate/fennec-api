@@ -1576,9 +1576,6 @@ mod glue {
             if !failed.is_empty() {
                 self.notice = Some((format!("Could not open {}", failed.join("; ")), true));
             }
-            if let Some(ci) = self.collections.iter().position(|(_, c)| !c.requests.is_empty()) {
-                self.open(Open::Request(ci, 0));
-            }
         }
 
         /// Every secret variable by its keychain key, `c/<folder's tag>/<name>`
