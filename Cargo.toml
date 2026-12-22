@@ -1,6 +1,6 @@
 [package]
 name = "fennec-api"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 license = "Apache-2.0"
 description = "API Client for Portix: send HTTP requests, keep them in collections, import and export Postman collections."
