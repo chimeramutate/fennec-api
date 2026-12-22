@@ -1,6 +1,6 @@
 [package]
 name = "portix-api-client"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 license = "Apache-2.0"
 description = "API Client for Portix: send HTTP requests, keep them in collections, import and export Postman collections."
