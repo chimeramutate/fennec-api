@@ -2116,6 +2116,9 @@ mod glue {
             if !matches!(r.kind, Kind::Http | Kind::Graphql) {
                 return None;
             }
+            if let Some(e) = self.refused(open) {
+                return Some(Err(e));
+            }
             if let Err(e) = self.token(open, false) {
                 return Some(Err(e));
             }
@@ -2174,14 +2177,22 @@ mod glue {
             got
         }
 
+        /// Why `open` is not sent: it runs scripts that came into its collection's folder
+        /// from outside Portix and are not trusted yet. It asks about them. Every way out,
+        /// waiting or not, Send or the Runner, goes through here.
+        fn refused(&mut self, open: Open) -> Option<String> {
+            let Open::Request(ci, _) = open else { return None };
+            let n = self.untrusted(ci, self.request(open)?.1);
+            (n > 0).then(|| {
+                self.trusting = Some(ci);
+                format!("Not sent: it runs {n} script{} from its collection's folder that you have not trusted yet.", if n == 1 { "" } else { "s" })
+            })
+        }
+
         /// Sends the request `open` shows, with its scripts, and keeps it in the history; none when it is not a request.
         fn send_one(&mut self, open: Open) -> Option<Result<Answer, String>> {
-            if let Open::Request(ci, _) = open {
-                let n = self.untrusted(ci, self.request(open)?.1);
-                if n > 0 {
-                    self.trusting = Some(ci);
-                    return Some(Err(format!("Not sent: it runs {n} script{} from its collection's folder that you have not trusted yet.", if n == 1 { "" } else { "s" })));
-                }
+            if let Some(e) = self.refused(open) {
+                return Some(Err(e));
             }
             if let Err(e) = self.token(open, false) {
                 return Some(Err(e));
