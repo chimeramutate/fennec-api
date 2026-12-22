@@ -16,6 +16,12 @@ pub mod postman;
 pub mod script;
 pub mod snippet;
 
+/// Whether keys read as ⌘: the host does not say the platform, so a home
+/// like Windows' (C:\…) or Linux's (/home, /root) means Ctrl, the rest a Mac.
+pub fn mac_home(home: &str) -> bool {
+    !(home.contains('\\') || home.get(1..2) == Some(":") || home.starts_with("/home/") || home == "/root" || home.starts_with("/root/"))
+}
+
 #[cfg(target_arch = "wasm32")]
 mod glue {
     use std::cell::RefCell;
@@ -340,6 +346,93 @@ mod glue {
             tip: Some(tip.into()),
             keys: vec![],
             pick: None,
+        }
+    }
+
+    /// Nothing open: what to do, the ways to start with their keys, and a request of each kind.
+    /// `fresh` is before any collection, when the first request is still to be made.
+    fn start_page(mac: bool, side_hidden: bool, fresh: bool) -> Node {
+        let row = Style { direction: Direction::Row, align: Some(Place::Center), ..Style::default() };
+        let small = |t: &str, color: Token| Node::Label { text: t.into(), style: Style { text_size: Some(TextSize::Xs), text_color: Some(color), ..Style::default() }, marks: vec![] };
+        let cap = |k: &str| bx(Style { padding_x: 4., padding_y: 1., radius: 3., min_width: Some(18.), justify: Some(Place::Center), background: Some(Token::SurfaceCard), border: Some(Token::Border), ..row.clone() }, vec![small(k, Token::Muted)], None, "");
+        let line = Style { gap: 12., padding_x: 8., padding_y: 3., min_height: Some(30.), radius: 5., justify: Some(Place::Between), full_width: true, text_color: Some(Token::Muted), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..row.clone() };
+        // A shortcut by its key and the modifier with ⌘ or Ctrl ("", "shift" or "alt"), drawn as
+        // the platform names it. Not Shift+N: the Mac's menus take it for New Profile's ⌘N.
+        // `bound` puts the keys on the line itself, for a shortcut not on the page already;
+        // on a line that picks a file, its keys open the dialog (Portix 0.1.23 and later).
+        let action = |id: &str, label: &str, key: Option<(&str, &str)>, bound: bool, pick: Option<Pick>, tip: Option<&str>| {
+            let caps = key.map(|(with, k)| {
+                let mut caps = vec![cap(if mac { "\u{2318}" } else { "Ctrl" })];
+                match with {
+                    "shift" => caps.push(cap(if mac { "\u{21e7}" } else { "Shift" })),
+                    "alt" => caps.push(cap(if mac { "\u{2325}" } else { "Alt" })),
+                    _ => {}
+                }
+                caps.push(cap(&k.to_uppercase()));
+                bx(Style { gap: 3., ..row.clone() }, caps, None, "")
+            });
+            let text = Node::Label { text: label.into(), style: Style { text_size: Some(TextSize::Sm), ..Style::default() }, marks: vec![] };
+            let mut node = bx(line.clone(), std::iter::once(text).chain(caps).collect(), Some(id), "");
+            if let Node::Box { pick: p, tip: t, keys, .. } = &mut node {
+                *p = pick;
+                *t = tip.map(str::to_owned);
+                if let Some((with, k)) = key.filter(|_| bound) {
+                    *keys = shortcut(with, k).into_iter().map(|keys| Key { keys, event: id.into() }).collect();
+                }
+            }
+            node
+        };
+        let actions = vec![
+            action("open-add", "New request", Some(("", "t")), false, None, None),
+            action("new-collection", "New collection", Some(("alt", "n")), false, None, None),
+            action("import", "Import", Some(("", "o")), true, Some(Pick::Text), Some("A collection (Postman, Insomnia, Bruno, OpenAPI) or a Postman environment")),
+            action("collection-open", "Open collection folder", Some(("shift", "o")), true, Some(Pick::Folder), Some("A collection kept in a folder of yours, as a team keeps one in git")),
+            action("sidebar-toggle", if side_hidden { "Show sidebar" } else { "Hide sidebar" }, Some(("", "b")), false, None, None),
+        ];
+        // Each kind by its icon in its colour and its name, so none is a guess.
+        let chip = |id: &str, icon: &str, tone: Token, label: &str| {
+            let text = Node::Label { text: label.into(), style: Style { text_size: Some(TextSize::Xs), ..Style::default() }, marks: vec![] };
+            let style = Style { gap: 4., padding_x: 7., padding_y: 2., radius: 5., border: Some(Token::Border), text_color: Some(Token::Muted), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..row.clone() };
+            let mut node = bx(style, vec![Node::Icon { name: icon.into(), color: Some(tone), size: Some(11.) }, text], Some(id), "");
+            if let Node::Box { tip, .. } = &mut node {
+                *tip = Some(format!("New {label} request"));
+            }
+            node
+        };
+        let kinds = vec![
+            chip("new-http", "public", Token::Accent, "HTTP"),
+            chip("new-graphql", "graphql", Token::Amber, "GraphQL"),
+            chip("new-ws", "cable", Token::Accent, "WebSocket"),
+            chip("new-sse", "rss_feed", Token::Amber, "Event stream"),
+            chip("new-grpc", "hub", Token::Accent, "gRPC"),
+        ];
+        let (title, about) = if fresh {
+            ("Send your first request", "Start a request, or bring your collections from Postman, Insomnia, Bruno or OpenAPI.")
+        } else {
+            ("No request open", "Pick one in the sidebar, or start something new.")
+        };
+        let about = small(about, Token::Muted);
+        let heading = bx(Style { gap: 6., align: Some(Place::Center), max_width: Some(360.), ..Style::default() }, vec![Node::Label { text: title.into(), style: Style { text_size: Some(TextSize::Sm), bold: true, text_color: Some(Token::Text), ..Style::default() }, marks: vec![] }, about], None, "");
+        let kinds = bx(Style { gap: 8., align: Some(Place::Center), ..Style::default() }, vec![small("Or start one by kind", Token::Muted), bx(Style { gap: 6., wrap: true, justify: Some(Place::Center), max_width: Some(460.), ..row.clone() }, kinds, None, "")], None, "");
+        bx(
+            Style { grow: true, full_width: true, gap: 18., align: Some(Place::Center), justify: Some(Place::Center), ..Style::default() },
+            vec![
+                heading,
+                bx(Style { width: Some(260.), gap: 1., ..Style::default() }, actions, None, ""),
+                kinds,
+            ],
+            None,
+            "",
+        )
+    }
+
+    /// A key with ⌘ and with Ctrl, and `with` ("", "shift" or "alt"), as Portix spells a
+    /// keystroke: Ctrl, then Alt, then ⌘, then Shift.
+    fn shortcut(with: &str, key: &str) -> [String; 2] {
+        match with {
+            "shift" => [format!("cmd-shift-{key}"), format!("ctrl-shift-{key}")],
+            "alt" => [format!("alt-cmd-{key}"), format!("ctrl-alt-{key}")],
+            _ => [format!("cmd-{key}"), format!("ctrl-{key}")],
         }
     }
 
@@ -2704,14 +2797,7 @@ mod glue {
                     self.request_page(&mut main, c, r, answer);
                     coded = Some((c, r));
                 }
-                _ => main.push(Node::Empty {
-                    title: if self.collections.is_empty() { "Send your first request".into() } else { "No request open".into() },
-                    text: if self.collections.is_empty() {
-                        "Make a new HTTP or GraphQL request, or import a collection from Postman, Insomnia, Bruno or an OpenAPI description.".into()
-                    } else {
-                        "Pick a request in the list, or make a new one.".into()
-                    },
-                }),
+                _ => main.push(start_page(crate::mac_home(&self.home), self.hide_side, self.collections.is_empty())),
             }
             // A run goes on whichever tab is open: each request asks for the next once drawn.
             if self.run.as_ref().is_some_and(|r| r.running && r.going.is_none()) {
@@ -2786,10 +2872,10 @@ mod glue {
             // Keys as in Postman: Cmd+Enter sends, Cmd+S saves (asking where, for a draft), Cmd+T opens a new request.
             let request = self.current().is_some_and(|o| self.request(o).is_some());
             // Cmd+B hides and shows the sidebar, as in VS Code.
-            let keys: Vec<Key> = [("enter", "send", request), ("s", "save-ask", request), ("t", "open-add", true), ("b", "sidebar-toggle", true)]
+            let keys: Vec<Key> = [("", "enter", "send", request), ("", "s", "save-ask", request), ("", "t", "open-add", true), ("alt", "n", "new-collection", true), ("", "b", "sidebar-toggle", true)]
                 .into_iter()
                 .filter(|(.., on)| *on && self.saving.is_none() && self.closing.is_empty())
-                .flat_map(|(k, event, _)| ["cmd", "ctrl"].map(|m| Key { keys: format!("{m}-{k}"), event: event.into() }))
+                .flat_map(|(with, k, event, _)| shortcut(with, k).into_iter().map(|keys| Key { keys, event: event.into() }))
                 .collect();
             if !keys.is_empty() {
                 main = vec![Node::Box { style: Style { grow: true, full_width: true, gap: 12., ..Style::default() }, children: main, click: None, value: String::new(), copy: None, tip: None, keys, pick: None }];
@@ -3552,6 +3638,8 @@ mod glue {
                     }
                     _ => self.keep_example(),
                 },
+                // Keys on a line that picks: before Portix 0.1.23 they come with no file.
+                "import" | "collection-open" if value.is_empty() => {}
                 "import" => self.import(value),
                 "collection-open" => self.open_folder(value),
                 "run-next" => self.run_next(),
@@ -4131,4 +4219,17 @@ mod glue {
     }
 
     export_extension!(ApiClient);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn keys_read_as_the_platform_names_them() {
+        for mac in ["/Users/ann", "/private/tmp/x/home2", ""] {
+            assert!(super::mac_home(mac), "{mac}");
+        }
+        for ctrl in ["C:\\Users\\ann", "D:/ann", "/home/ann", "/root"] {
+            assert!(!super::mac_home(ctrl), "{ctrl}");
+        }
+    }
 }
