@@ -639,6 +639,20 @@ mod glue {
         bx(Style { width: Some(520.), gap: 14., padding_x: 20., padding_y: 18., radius: 10., background: Some(Token::SurfaceCard), border: Some(Token::Border), ..Style::default() }, std::iter::once(head).chain(body).collect(), None, "")
     }
 
+    /// An empty cover over its column, under an open menu: a click on it only shuts the menu.
+    fn click_away() -> Node {
+        Node::Box {
+            style: Style { absolute: true, top: Some(0.), right: Some(0.), bottom: Some(0.), left: Some(0.), float: true, ..Style::default() },
+            children: vec![],
+            click: Some("menu-close".into()),
+            value: String::new(),
+            copy: None,
+            tip: None,
+            keys: vec![],
+            pick: None,
+        }
+    }
+
     /// A dialog over the whole page, so nothing behind it takes a click while it is open; Escape sends `cancel`.
     fn overlay(card: Node, cancel: &str) -> Node {
         Node::Box {
@@ -3236,7 +3250,7 @@ mod glue {
             // The search stays at the top; the rest scrolls under it.
             let head = side.remove(0);
             let list = Node::Scroll { id: "side-list".into(), style: Style { grow: true, full_width: true, ..Style::default() }, children: side, lazy: false };
-            let side = vec![keyed(bx(Style { full_width: true, full_height: true, ..Style::default() }, vec![head, list], None, ""), "secondary-f", "find-focus")];
+            let mut side = vec![keyed(bx(Style { full_width: true, full_height: true, ..Style::default() }, vec![head, list], None, ""), "secondary-f", "find-focus")];
             let mut main = Vec::new();
             if let Some((text, error)) = &self.notice {
                 main.push(Node::text(text.clone(), if *error { TextStyle::Error } else { TextStyle::Muted }));
@@ -3387,6 +3401,11 @@ mod glue {
             }
             if let Some((_, c)) = self.sharing.and_then(|ci| self.collections.get(ci)) {
                 main.push(share_dialog(c, self.share_format));
+            }
+            // A menu open: a click anywhere else, sidebar or page, only shuts it, as a menu does.
+            if self.adding || self.picking_lang || self.picking_status {
+                main.push(click_away());
+                side.push(click_away());
             }
             // Its line is dragged to size the sidebar, or to shut and open it;
             // shut, a button by the line, where the hide button was, opens it.
