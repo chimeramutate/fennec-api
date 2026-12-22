@@ -3473,7 +3473,7 @@ mod glue {
             // Each kind's tag in its own colour, as its icon has, as HTTP's methods have theirs.
             let tag = |t: &str| Node::Label { text: t.into(), style: Style { mono: true, text_color: kind_icon(r.kind).map(|(_, c)| c), ..Style::default() }, marks: vec![] };
             let method = match r.kind {
-                Kind::Graphql => tag("POST"),
+                Kind::Graphql => tag("GQL"),
                 Kind::Websocket => tag("WS"),
                 Kind::Sse => tag("SSE"),
                 Kind::Grpc => tag("gRPC"),
