@@ -1760,16 +1760,30 @@ mod glue {
         /// What a tab shows as its title; empty when what it showed is gone.
         fn tab_label(&self, o: Open) -> String {
             match (&o, self.request(o)) {
-                // A kind other than HTTP shows as its icon; HTTP's method stays, as it says more.
-                (_, Some((_, r))) if r.kind != Kind::Http => r.name.clone(),
-                (_, Some((_, r))) => format!("{}  {}", tag(r).0, r.name),
+                // The kind or method shows beside it, as `tab_of` adds them.
+                (_, Some((_, r))) => r.name.clone(),
                 (Open::Settings(ci), _) => self.collections.get(*ci).map_or(String::new(), |(_, c)| c.name.clone()),
-                (Open::Example(ci, ri, ei), _) => self.example(*ci, *ri, *ei).map_or(String::new(), |(r, x)| format!("{}  {}", tag(r).0, x.name)),
+                (Open::Example(ci, ri, ei), _) => self.example(*ci, *ri, *ei).map_or(String::new(), |(_, x)| x.name.clone()),
                 (Open::Folder(ci, fi), _) => self.collections.get(*ci).and_then(|(_, c)| c.folders.get(*fi)).and_then(|f| f.path.last()).cloned().unwrap_or_default(),
                 (Open::Environment(i), _) => self.environments.get(*i).map_or(String::new(), |e| e.name.clone()),
                 (Open::Runner, _) => "Runner".into(),
                 _ => String::new(),
             }
+        }
+
+        /// A tab for what is open: a request's kind as its icon, or its HTTP method as a tag coloured as the tree's.
+        fn tab_of(&self, id: String, o: Open, label: String) -> Tab {
+            let r = match o {
+                Open::Example(ci, ri, ei) => self.example(ci, ri, ei).map(|(r, _)| r),
+                _ => self.request(o).map(|(_, r)| r),
+            };
+            let mut t = Tab { id, label, ..Tab::default() };
+            match r.map(|r| (r, kind_icon(r.kind))) {
+                Some((_, Some((icon, c)))) => (t.icon, t.icon_color) = (icon.into(), Some(c)),
+                Some((r, None)) => (t.tag, t.tag_color) = (tag(r).0.into(), Some(method_color(&r.method))),
+                None => {}
+            }
+            t
         }
 
         fn close(&mut self, i: usize) {
@@ -3133,12 +3147,9 @@ mod glue {
                     .tabs
                     .iter()
                     .enumerate()
-                    .map(|(i, (o, _))| {
-                        let (icon, icon_color) = self.request(*o).and_then(|(_, r)| kind_icon(r.kind)).map_or((String::new(), None), |(n, t)| (n.to_owned(), Some(t)));
-                        Tab { id: i.to_string(), label: self.tab_label(*o), icon, icon_color }
-                    })
+                    .map(|(i, (o, _))| self.tab_of(i.to_string(), *o, self.tab_label(*o)))
                     .collect();
-                let closed = self.closed.iter().enumerate().map(|(i, (_, label))| Tab { id: i.to_string(), label: label.clone(), ..Tab::default() }).collect();
+                let closed = self.closed.iter().enumerate().map(|(i, (o, label))| self.tab_of(i.to_string(), *o, label.clone())).collect();
                 let dirty = self.tabs.iter().enumerate().filter(|(_, (o, _))| self.marked(*o)).map(|(i, _)| i.to_string()).collect();
                 let menu = ["Close", "Close others", "Close to the right", "Close all", "Force close", "Force close all"].map(String::from).to_vec();
                 let tabs = Node::Tabs { id: "open".into(), tabs, selected: self.active.map(|i| i.to_string()), closable: true, add: Some("New HTTP request".into()), menu, find: true, closed, dirty };
