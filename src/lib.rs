@@ -110,6 +110,8 @@ mod glue {
         order: Vec<usize>,
         ran: Vec<Ran>,
         running: bool,
+        /// The request going out now and when it left, while the page goes on.
+        going: Option<(usize, std::time::Instant)>,
     }
 
     /// One request of a run, as it went.
@@ -168,6 +170,17 @@ mod glue {
         close: bool,
         /// Asked for by Save as example on a draft: its answer becomes an example once saved.
         example: bool,
+    }
+
+    /// What a scripted send keeps for its answer: the post-response scripts
+    /// and what they run with, as `scripted_send` runs them.
+    struct Post {
+        scripts: Vec<String>,
+        variables: Vec<Kv>,
+        request: script::Sent,
+        ctx: script::Ctx,
+        /// The collection's variables before the scripts, to tell what they changed.
+        before: Vec<Kv>,
     }
 
     struct State {
@@ -237,7 +250,7 @@ mod glue {
         /// Requests going out while the page goes on: the tab, Portix's id for it, and what reads and keeps its answer.
         /// Requests going out: their tab, the host's id, what went, the request as
         /// it was kept, and when it left, for the time it has taken so far.
-        sending: Vec<(Open, u32, Prepared, Request, std::time::Instant)>,
+        sending: Vec<(Open, u32, Prepared, Request, std::time::Instant, Option<Post>)>,
         /// The last run, going on or done.
         run: Option<Run>,
         /// GraphQL schemas fetched this session, by the address asked.
@@ -1932,14 +1945,40 @@ mod glue {
                     i += 1;
                     continue;
                 };
-                let (open, _, p, kept, _) = self.sending.remove(i);
-                let answer = finish(&p, got);
+                let (open, _, p, kept, _, post) = self.sending.remove(i);
+                let mut answer = finish(&p, got);
+                // A scripted send's post-response scripts run on the answer, as `scripted_send`'s do.
+                let changed = post.and_then(|post| {
+                    let mut variables = post.variables;
+                    if let Ok(a) = &mut answer {
+                        let got = script::Got { code: a.status, millis: a.millis, headers: a.headers.clone(), body: a.body.clone() };
+                        let scripts: Vec<&str> = post.scripts.iter().map(String::as_str).collect();
+                        let ran = script::run(&scripts, variables, post.request, Some(got), &post.ctx);
+                        variables = ran.variables;
+                        a.tests = ran.tests;
+                        ran.console.iter().for_each(|l| host::log(l));
+                        if let Some(e) = ran.error {
+                            host::error(&format!("Post-response script failed: {e}"));
+                        }
+                    }
+                    (variables != post.before).then_some(variables)
+                });
                 if let Ok(a) = &answer {
                     cookies::take(&mut self.jar, &a.url, &a.headers, now());
                 }
                 self.history.insert(0, model::Sent { at: now(), request: kept, status: answer.as_ref().ok().map(|a| a.status) });
                 self.history.truncate(HISTORY_MAX);
                 self.save_kept();
+                if let Some(v) = changed {
+                    self.take_variables(open, v);
+                }
+                if let (Open::Request(ci, ri), Some(run)) = (open, &self.run)
+                    && run.ci == ci
+                    && run.going.is_some_and(|(r, _)| r == ri)
+                {
+                    let name = self.collections[ci].1.requests.get(ri).map_or(String::new(), |r| r.name.clone());
+                    self.run_took(ri, name, answer.as_ref());
+                }
                 self.answer_to(open, answer);
             }
             let mut wait = 300;
@@ -1997,11 +2036,14 @@ mod glue {
 
         fn send(&mut self) {
             let Some(open) = self.current() else { return };
-            if self.start_send(open) {
-                return;
+            match self.start_send(open) {
+                Some(Ok(())) => {}
+                Some(Err(e)) => self.answer_to(open, Err(e)),
+                None => {
+                    let Some(answer) = self.send_one(open) else { return };
+                    self.answer_to(open, answer);
+                }
             }
-            let Some(answer) = self.send_one(open) else { return };
-            self.answer_to(open, answer);
         }
 
         /// Shows `answer` in the tab of `open`, if it is still open.
@@ -2011,27 +2053,43 @@ mod glue {
             }
         }
 
-        /// Sends an HTTP or GraphQL request without scripts while the page goes on; false for any
-        /// other, which `send_one` sends while the page waits.
-        // ponytail: scripts and gRPC still wait; their sends would need the script run split around it.
-        fn start_send(&mut self, open: Open) -> bool {
-            let Some((c, r)) = self.request(open) else { return false };
-            let scripted = c.scripts(r, false).into_iter().chain(c.scripts(r, true)).any(|s| !s.trim().is_empty());
-            if scripted || !matches!(r.kind, Kind::Http | Kind::Graphql) {
-                return false;
+        /// Starts an HTTP or GraphQL request, its scripts around it, while the page goes on; `poll`
+        /// takes the answer. None for any other kind, which `send_one` sends while the page waits.
+        // ponytail: gRPC still waits; it would need a call the host answers later.
+        fn start_send(&mut self, open: Open) -> Option<Result<(), String>> {
+            let (_, r) = self.request(open)?;
+            if !matches!(r.kind, Kind::Http | Kind::Graphql) {
+                return None;
             }
             if let Err(e) = self.token(open, false) {
-                self.answer_to(open, Err(e));
-                return true;
+                return Some(Err(e));
             }
-            let Some((c, r)) = self.request(open) else { return true };
+            let Some((c, r)) = self.request(open) else { return Some(Err("The request is gone.".into())) };
             let kept = self.kept(c, r);
-            let started = prepare(&c.resolved(self.env()), r, &self.jar).and_then(|p| http::start(&p.wire, &p.settings, p.payload.as_ref()).map(|id| (id, p)));
-            match started {
-                Ok((id, p)) => self.sending.push((open, id, p, kept, std::time::Instant::now())),
-                Err(e) => self.answer_to(open, Err(e)),
-            }
-            true
+            let resolved = c.resolved(self.env());
+            // Pre-request scripts run now; the request they leave goes as any other.
+            let scripted = c.scripts(r, false).into_iter().chain(c.scripts(r, true)).any(|s| !s.trim().is_empty());
+            let ready = if scripted {
+                let env = self.env().map(|e| e.name.clone()).unwrap_or_default();
+                let ctx = script::Ctx::new(&r.name, &env, script_send);
+                let scripts = c.scripts(r, true).into_iter().map(str::to_owned).collect();
+                match script::prepare(&resolved, r, &ctx) {
+                    Ok((c2, r2, pre)) => {
+                        pre.console.iter().for_each(|l| host::log(l));
+                        let post = Post { scripts, variables: c2.variables.clone(), request: pre.request, ctx, before: resolved.variables.clone() };
+                        Ok((c2, r2, Some(post)))
+                    }
+                    Err((e, logged)) => {
+                        logged.iter().for_each(|l| host::log(l));
+                        host::error(&e);
+                        Err(e)
+                    }
+                }
+            } else {
+                Ok((resolved, r.clone(), None))
+            };
+            let started = ready.and_then(|(c2, r2, post)| prepare(&c2, &r2, &self.jar).and_then(|p| http::start(&p.wire, &p.settings, p.payload.as_ref()).map(|id| (id, p, post))));
+            Some(started.map(|(id, p, post)| self.sending.push((open, id, p, kept, std::time::Instant::now(), post))))
         }
 
         /// The gRPC schema of the request `open` shows, kept for the session; `again` asks anew.
@@ -2093,21 +2151,26 @@ mod glue {
             self.history.truncate(HISTORY_MAX);
             self.save_kept();
             if let Some(v) = variables {
-                let name = self.environment.clone();
-                let env = self.environments.iter_mut().find(|e| e.name == name);
-                let had_env = env.is_some();
-                match open {
-                    Open::Request(ci, _) => self.collections[ci].1.take_back(env, v),
-                    _ => self.drafts.take_back(env, v),
-                }
-                if let Open::Request(ci, _) = open {
-                    self.save(ci);
-                }
-                if had_env {
-                    self.save_envs();
-                }
+                self.take_variables(open, v);
             }
             Some(answer)
+        }
+
+        /// Variables a script changed, back into the environment in use or the collection.
+        fn take_variables(&mut self, open: Open, v: Vec<Kv>) {
+            let name = self.environment.clone();
+            let env = self.environments.iter_mut().find(|e| e.name == name);
+            let had_env = env.is_some();
+            match open {
+                Open::Request(ci, _) => self.collections[ci].1.take_back(env, v),
+                _ => self.drafts.take_back(env, v),
+            }
+            if let Open::Request(ci, _) = open {
+                self.save(ci);
+            }
+            if had_env {
+                self.save_envs();
+            }
         }
 
         /// Starts running the requests of collection `ci` under `folder`, and shows the runner.
@@ -2118,13 +2181,13 @@ mod glue {
                 self.notice = Some(("There are no requests to run there.".into(), false));
                 return;
             }
-            self.run = Some(Run { ci, folder, order, ran: Vec::new(), running: true });
+            self.run = Some(Run { ci, folder, order, ran: Vec::new(), running: true, going: None });
             self.open(Open::Runner);
         }
 
         /// Sends the run's next request; the page then asks for the one after.
         fn run_next(&mut self) {
-            let Some(run) = self.run.as_ref().filter(|r| r.running) else { return };
+            let Some(run) = self.run.as_ref().filter(|r| r.running && r.going.is_none()) else { return };
             let (ci, at) = (run.ci, run.ran.len());
             let next = run.order.get(at).copied().filter(|ri| self.collections.get(ci).is_some_and(|(_, c)| *ri < c.requests.len()));
             let Some(ri) = next else {
@@ -2134,14 +2197,30 @@ mod glue {
                 return;
             };
             let name = self.collections[ci].1.requests[ri].name.clone();
-            let answer = self.send_one(Open::Request(ci, ri)).unwrap_or_else(|| Err("The request is gone.".into()));
+            // Out while the page goes on, its time counting; `poll` brings the answer to `ran`.
+            let answer = match self.start_send(Open::Request(ci, ri)) {
+                Some(Ok(())) => {
+                    if let Some(run) = &mut self.run {
+                        run.going = Some((ri, std::time::Instant::now()));
+                    }
+                    return;
+                }
+                Some(Err(e)) => Err(e),
+                None => self.send_one(Open::Request(ci, ri)).unwrap_or_else(|| Err("The request is gone.".into())),
+            };
+            self.run_took(ri, name, answer.as_ref());
+        }
+
+        /// Puts the answer to the run's request `ri` in its results.
+        fn run_took(&mut self, ri: usize, name: String, answer: Result<&Answer, &String>) {
             let Some(run) = &mut self.run else { return };
             let ran = match answer {
-                Ok(a) => Ran { ri, name, status: Ok(a.status), nanos: if a.nanos > 0 { a.nanos } else { u64::from(a.millis) * 1_000_000 }, tests: a.tests },
-                Err(e) => Ran { ri, name, status: Err(e), nanos: 0, tests: Vec::new() },
+                Ok(a) => Ran { ri, name, status: Ok(a.status), nanos: if a.nanos > 0 { a.nanos } else { u64::from(a.millis) * 1_000_000 }, tests: a.tests.clone() },
+                Err(e) => Ran { ri, name, status: Err(e.clone()), nanos: 0, tests: Vec::new() },
             };
+            run.going = None;
             run.ran.push(ran);
-            run.running = run.ran.len() < run.order.len();
+            run.running = run.running && run.ran.len() < run.order.len();
         }
 
         fn runner_page(&self, main: &mut Vec<Node>, run: &Run) {
@@ -2160,7 +2239,9 @@ mod glue {
             let failed = tests.iter().filter(|t| !t.passed).count();
             let bad = |r: &Ran| r.status.as_ref().map_or(true, |s| *s >= 400) || r.tests.iter().any(|t| !t.passed);
             let errors = run.ran.iter().filter(|r| bad(r)).count();
-            let nanos: u64 = run.ran.iter().map(|r| r.nanos).sum();
+            // The one going out counts as it goes.
+            let going = run.going.map_or(0, |(_, at)| at.elapsed().as_nanos() as u64);
+            let nanos: u64 = run.ran.iter().map(|r| r.nanos).sum::<u64>() + going;
             let mut summary = format!("{} of {n} sent", run.ran.len());
             if errors > 0 {
                 summary += &format!(" \u{b7} {errors} failed");
@@ -2186,8 +2267,10 @@ mod glue {
                     }
                     None => {
                         let name = c.requests.get(*ri).map_or(String::new(), |r| r.name.clone());
-                        let waiting = if run.running && i == run.ran.len() { "Sending\u{2026}" } else { "" };
-                        Row { id: i.to_string(), cells: vec![name, waiting.into(), String::new(), String::new()], status: Some(Status::Neutral) }
+                        let now = run.running && i == run.ran.len();
+                        let waiting = if now { "Sending\u{2026}" } else { "" };
+                        let time = if now && going > 0 { model::took_ns(going) } else { String::new() };
+                        Row { id: i.to_string(), cells: vec![name, waiting.into(), time, String::new()], status: Some(Status::Neutral) }
                     }
                 })
                 .collect();
@@ -2554,7 +2637,7 @@ mod glue {
                 }),
             }
             // A run goes on whichever tab is open: each request asks for the next once drawn.
-            if self.run.as_ref().is_some_and(|r| r.running) {
+            if self.run.as_ref().is_some_and(|r| r.running && r.going.is_none()) {
                 main.push(Node::Steps { steps: Vec::new(), next: Some("run-next".into()) });
             }
             // Open connections, and requests going out, are read again as soon as the page is drawn.
@@ -3386,8 +3469,17 @@ mod glue {
                 "collection-open" => self.open_folder(value),
                 "run-next" => self.run_next(),
                 "run-stop" => {
-                    if let Some(run) = &mut self.run {
+                    let going = self.run.as_mut().and_then(|run| {
                         run.running = false;
+                        run.going.map(|(ri, _)| (run.ci, ri))
+                    });
+                    // The one going out ends as cancelled.
+                    if let Some((ci, ri)) = going {
+                        if let Some(at) = self.sending.iter().position(|s| s.0 == Open::Request(ci, ri)) {
+                            http::cancel(self.sending.remove(at).1);
+                        }
+                        let name = self.collections.get(ci).and_then(|(_, c)| c.requests.get(ri)).map_or(String::new(), |r| r.name.clone());
+                        self.run_took(ri, name, Err(&"Cancelled.".to_owned()));
                     }
                 }
                 "run-start" => {
