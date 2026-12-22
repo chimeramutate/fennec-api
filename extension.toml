@@ -1,8 +1,9 @@
 id = "api-client"
 name = "Portix API Client"
-version = "0.1.6"
+version = "0.1.7"
 schema_version = 1
-# Response timing needs Portix 0.1.19; other compact UI features need 0.1.16.
+# Response timing needs Portix 0.1.19. With 0.1.20 the sidebar lays itself out as its
+# line is dragged and the keys work from anywhere on the page; 0.1.19 still runs it.
 min_portix = "0.1.19"
 authors = ["Portix"]
 description = "Send HTTP and GraphQL requests and read the answers: status, time, headers and body, with images and pages previewed. Open WebSockets and server-sent event streams. Keep requests in collections with {{variables}}, run a collection's requests in turn with the Runner, and import from Postman, Insomnia, Bruno and OpenAPI."
