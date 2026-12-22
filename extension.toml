@@ -7,7 +7,7 @@ schema_version = 1
 # page's Cmd+O and Cmd+Shift+O open the file dialog; with 0.1.24 MQTT and RabbitMQ
 # connect (they need its TCP connections) and tabs show each request's kind as an
 # icon and its method in colour. 0.1.19 still runs it.
-min_portix = "0.1.19"
+min_portix = "0.1.26"
 authors = ["Portix"]
 description = "Send HTTP and GraphQL requests and read the answers: status, time, headers and body, with images and pages previewed. Open WebSockets, server-sent event streams and Socket.IO, and publish and subscribe over MQTT and RabbitMQ. Keep requests in collections with {{variables}}, run a collection's requests in turn with the Runner, and import from Postman, Insomnia, Bruno and OpenAPI."
 repository = "https://github.com/chimeramutate/fennec-api"

@@ -32,7 +32,7 @@ mod glue {
 
     use portix_extension::guest::portix::extension::{files, folders, grpc as rpc, host, http, secrets, storage, streams};
     use portix_extension::guest::{Guest, export_extension};
-    use portix_extension::ui::{Direction, Field, Hover, Key, Node, Pair, Pick, Place, Row, Status, Style, Tab, TextSize, TextStyle, Token, TreeItem};
+    use portix_extension::ui::{Direction, Field, Hover, Key, Node, Pair, Pick, Place, Row, SelectAction, Status, Style, Tab, TextSize, TextStyle, Token, TreeItem};
 
     use crate::model::{self, Auth, BodyMode, Collection, Environment, Folder, Kind, Kv, OAuth2, Request};
     use std::collections::HashMap;
@@ -94,7 +94,7 @@ mod glue {
     impl Answer {
         /// How long it took, to the nanosecond where Portix said.
         fn took(&self) -> String {
-            if self.nanos > 0 { model::took_ns(self.nanos) } else { model::took(self.millis) }
+            model::took_ns(if self.nanos > 0 { self.nanos } else { u64::from(self.millis) * 1_000_000 })
         }
     }
 
@@ -142,8 +142,8 @@ mod glue {
         id: Option<u32>,
         /// Whether the handshake is done: an "open" line came. Till then it is connecting.
         ready: bool,
-        /// (kind, milliseconds since connecting, text), oldest first; "sent" for ours.
-        lines: Vec<(String, u32, String)>,
+        /// (kind, nanoseconds since connecting, text), oldest first; "sent" for ours.
+        lines: Vec<(String, u64, String)>,
         /// When connecting began, for the time of what we send.
         started: Option<std::time::Instant>,
         /// For Socket.IO: the namespace, and the ack id of the next event sent.
@@ -177,8 +177,8 @@ mod glue {
     }
 
     impl Live {
-        fn ms(&self) -> u32 {
-            self.started.map_or(0, |t| u32::try_from(t.elapsed().as_millis()).unwrap_or(u32::MAX))
+        fn ns(&self) -> u64 {
+            self.started.map_or(0, |t| u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX))
         }
 
         fn end(&mut self, why: &str) {
@@ -188,7 +188,7 @@ mod glue {
                     let _ = streams::send(id, &b64(&crate::mqtt::DISCONNECT));
                 }
                 streams::close(id);
-                let at = self.ms();
+                let at = self.ns();
                 self.lines.push(("close".into(), at, why.into()));
             }
         }
@@ -977,7 +977,7 @@ mod glue {
     }
 
     fn qos_choice(id: &str, qos: u8) -> Node {
-        Node::Select { id: id.into(), label: String::new(), options: vec!["QoS 0".into(), "QoS 1".into(), "QoS 2".into()], selected: Some(format!("QoS {}", qos.min(2))), colors: vec![], search: false }
+        Node::Select { id: id.into(), label: String::new(), options: vec!["QoS 0".into(), "QoS 1".into(), "QoS 2".into()], selected: Some(format!("QoS {}", qos.min(2))), colors: vec![], search: false, note: String::new(), actions: vec![] }
     }
 
     /// MQTT's Settings tab: how it connects.
@@ -1085,7 +1085,7 @@ mod glue {
                 let message = Node::Label { text: shown, style: Style { grow: true, mono: true, text_size: Some(TextSize::Xs), ..Style::default() }, marks: vec![] };
                 Node::Box {
                     style: Style { direction: Direction::Row, gap: 10., padding_x: 10., padding_y: 5., full_width: true, hover: Some(Hover { background: Some(Token::Selected), text_color: None }), ..Style::default() },
-                    children: vec![small(label.into(), 72., tone, false), small(model::took(*at), 64., Token::Muted, true), message],
+                    children: vec![small(label.into(), 72., tone, false), small(model::took_ns(*at), 64., Token::Muted, true), message],
                     click: None,
                     value: String::new(),
                     copy: Some(text.clone()),
@@ -1227,7 +1227,8 @@ mod glue {
         let url = grpc::address(&w.url);
         let line = format!("gRPC {url}/{}", r.rpc);
         let a = grpc_call(c, r, &format!("/{}", r.rpc), messages, true).inspect_err(|e| host::error(&format!("{line} \u{b7} {e}")))?;
-        let said = format!("{line} \u{b7} {} {} \u{b7} {}", a.status, grpc::code(a.status), model::took(a.millis));
+        let nanos = rpc::took_nanos();
+        let said = format!("{line} \u{b7} {} {} \u{b7} {}", a.status, grpc::code(a.status), model::took_ns(nanos));
         if a.status == 0 { host::log(&said) } else { host::error(&said) }
         let decoded = grpc::decode(&m, &a.messages);
         let body = match (&decoded, a.messages.is_empty()) {
@@ -1237,7 +1238,7 @@ mod glue {
             _ => String::new(),
         };
         let headers = a.headers.into_iter().chain(a.trailers).map(|h| (h.name, h.value)).collect();
-        Ok(Answer { url: format!("{url}/{}", r.rpc), status: 200, millis: a.millis, headers, body, grpc: Some(a.status), ..Answer::default() })
+        Ok(Answer { url: format!("{url}/{}", r.rpc), status: 200, millis: a.millis, nanos, headers, body, grpc: Some(a.status), ..Answer::default() })
     }
 
     /// A request ready to go, with what its answer is read and logged with.
@@ -1395,7 +1396,7 @@ mod glue {
         let line = format!("{} {} (pm.sendRequest)", s.method, s.url);
         match http::send(&http::Request { method: s.method.clone(), url: s.url.clone(), headers, body: s.body.clone() }) {
             Ok(a) => {
-                let text = format!("{line} \u{b7} {} {} \u{b7} {}\n\nResponse body\n{}", a.status, model::reason(a.status), model::took(a.millis), a.body);
+                let text = format!("{line} \u{b7} {} {} \u{b7} {}\n\nResponse body\n{}", a.status, model::reason(a.status), model::took_ns(http::took_nanos()), a.body);
                 if a.status >= 400 { host::error(&text) } else { host::log(&text) }
                 Ok(script::Got { code: a.status, millis: a.millis, headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(), body: a.body })
             }
@@ -2246,7 +2247,8 @@ mod glue {
                     if let Some(h) = &hello
                         && let Err(e) = streams::send(id, &b64(h))
                     {
-                        l.lines.push(("error".into(), 0, e));
+                        let at = l.ns();
+                        l.lines.push(("error".into(), at, e));
                     }
                     if let Some(o) = &options {
                         let client = if o.client_id.trim().is_empty() {
@@ -2259,16 +2261,15 @@ mod glue {
                         let login = login.as_deref().map(|l| l.split_once(':').unwrap_or((l, "")));
                         let will = (!o.will_topic.trim().is_empty()).then(|| crate::mqtt::Will { topic: o.will_topic.trim(), message: o.will_message.as_bytes(), qos: o.will_qos, retain: o.will_retain });
                         if let Err(e) = streams::send(id, &b64(&crate::mqtt::connect(&client, login, o.keep_alive(), !o.keep_session, will.as_ref()))) {
-                            l.lines.push(("error".into(), 0, e));
+                            let at = l.ns();
+                            l.lines.push(("error".into(), at, e));
                         }
                     }
                 }
-                // Before Portix 0.1.24 there are no TCP connections, and it says so in its own words.
-                Err(e) if (l.mqtt.is_some() || l.amqp.is_some() || l.kafka.is_some()) && (e.contains("may not connect") || e.contains("is not a ws://")) => {
-                    let what = if l.mqtt.is_some() { "MQTT" } else if l.kafka.is_some() { "Kafka" } else { "RabbitMQ" };
-                    l.lines.push(("error".into(), 0, format!("{what} needs Portix 0.1.24 or later.")));
+                Err(e) => {
+                    let at = l.ns();
+                    l.lines.push(("error".into(), at, e));
                 }
-                Err(e) => l.lines.push(("error".into(), 0, e)),
             }
         }
 
@@ -2288,7 +2289,7 @@ mod glue {
             }
             *last = std::time::Instant::now();
             if let Err(e) = streams::send(id, &b64(&bytes)) {
-                let at = l.ms();
+                let at = l.ns();
                 l.lines.push(("error".into(), at, e));
             }
         }
@@ -2308,7 +2309,7 @@ mod glue {
             if !bytes.is_empty()
                 && let Err(e) = streams::send(id, &b64(&bytes))
             {
-                let at = l.ms();
+                let at = l.ns();
                 l.lines.push(("error".into(), at, e));
             }
         }
@@ -2328,7 +2329,7 @@ mod glue {
             m.filters = wanted;
             m.last = std::time::Instant::now();
             if let Err(e) = streams::send(id, &b64(&packet)) {
-                let at = l.ms();
+                let at = l.ns();
                 l.lines.push(("error".into(), at, e));
             }
         }
@@ -2372,7 +2373,7 @@ mod glue {
                 self.notice = Some(("Connect first, then send.".into(), true));
                 return;
             };
-            let at = l.ms();
+            let at = l.ns();
             // Socket.IO's event without a name is `message`, as its `send()` makes it.
             if l.amqp.as_ref().is_some_and(|(s, _)| !s.is_open()) || l.kafka.as_ref().is_some_and(|s| !s.is_open()) {
                 self.notice = Some((format!("Still connecting: {} once it says Connected.", if l.kafka.is_some() { "produce" } else { "publish" }), true));
@@ -2500,7 +2501,10 @@ mod glue {
                         let _ = streams::send(id, &b64(&due));
                     }
                 }
-                for m in streams::take(id, wait) {
+                let taken = streams::take(id, wait);
+                let nanos = streams::take_nanos();
+                for (n, m) in taken.into_iter().enumerate() {
+                    let at = nanos.get(n).copied().unwrap_or(u64::from(m.at) * 1_000_000);
                     let done = matches!(m.kind.as_str(), "close" | "error");
                     if let Some(s) = &mut l.kafka
                         && matches!(m.kind.as_str(), "open" | "bytes")
@@ -2514,7 +2518,7 @@ mod glue {
                         let mut end = false;
                         for e in events {
                             match e {
-                                crate::kafka::Event::Line(k, t) => l.lines.push((k.into(), m.at, t)),
+                                crate::kafka::Event::Line(k, t) => l.lines.push((k.into(), at, t)),
                                 crate::kafka::Event::Ended => end = true,
                             }
                         }
@@ -2538,7 +2542,7 @@ mod glue {
                         let mut end = false;
                         for e in events {
                             match e {
-                                crate::amqp::Event::Line(k, t) => l.lines.push((k.into(), m.at, t)),
+                                crate::amqp::Event::Line(k, t) => l.lines.push((k.into(), at, t)),
                                 crate::amqp::Event::Ended => end = true,
                             }
                         }
@@ -2558,7 +2562,7 @@ mod glue {
                         for read in crate::mqtt::take(&mut q.buf) {
                             match read {
                                 crate::mqtt::Read::Connected => {
-                                    l.lines.push(("open".into(), m.at, "Connected to the broker".into()));
+                                    l.lines.push(("open".into(), at, "Connected to the broker".into()));
                                     if !q.filters.is_empty() {
                                         let packet = crate::mqtt::subscribe(q.next_id, &q.filters);
                                         q.next_id = q.next_id.wrapping_add(1).max(1);
@@ -2568,24 +2572,24 @@ mod glue {
                                 crate::mqtt::Read::Subscribed(taken) => {
                                     let (ok, refused): (Vec<_>, Vec<_>) = q.filters.iter().zip(taken.iter().chain(std::iter::repeat(&true))).partition(|(_, t)| **t);
                                     if !ok.is_empty() {
-                                        l.lines.push(("open".into(), m.at, format!("Subscribed to {}", ok.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>().join(", "))));
+                                        l.lines.push(("open".into(), at, format!("Subscribed to {}", ok.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>().join(", "))));
                                     }
                                     if !refused.is_empty() {
-                                        l.lines.push(("error".into(), m.at, format!("The broker refused {}", refused.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>().join(", "))));
+                                        l.lines.push(("error".into(), at, format!("The broker refused {}", refused.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>().join(", "))));
                                     }
                                 }
                                 crate::mqtt::Read::Message { topic, payload, retained, ack } => {
                                     if let Some(ack) = ack {
                                         let _ = streams::send(id, &b64(&ack));
                                     }
-                                    l.lines.push(("event".into(), m.at, format!("{topic}{}: {payload}", if retained { " (retained)" } else { "" })));
+                                    l.lines.push(("event".into(), at, format!("{topic}{}: {payload}", if retained { " (retained)" } else { "" })));
                                 }
-                                crate::mqtt::Read::Delivered(pid, qos) => l.lines.push(("ack".into(), m.at, format!("The broker has packet {pid} (QoS {qos})"))),
+                                crate::mqtt::Read::Delivered(pid, qos) => l.lines.push(("ack".into(), at, format!("The broker has packet {pid} (QoS {qos})"))),
                                 crate::mqtt::Read::Reply(packet) => {
                                     let _ = streams::send(id, &b64(&packet));
                                 }
                                 crate::mqtt::Read::Line(k, t) => {
-                                    l.lines.push((k.into(), m.at, t));
+                                    l.lines.push((k.into(), at, t));
                                     end = true;
                                 }
                                 crate::mqtt::Read::Quiet => {}
@@ -2606,12 +2610,12 @@ mod glue {
                             _ if m.kind == "open" => {}
                             crate::socketio::Read::Answer(a) => {
                                 if let Err(e) = streams::send(id, &a) {
-                                    l.lines.push(("error".into(), m.at, e));
+                                    l.lines.push(("error".into(), at, e));
                                 }
                             }
                             // A refused namespace or the server leaving ends the connection too.
                             crate::socketio::Read::Line(k, t) => {
-                                l.lines.push((k.into(), m.at, t));
+                                l.lines.push((k.into(), at, t));
                                 if matches!(k, "close" | "error") {
                                     streams::close(id);
                                     l.id = None;
@@ -2622,7 +2626,7 @@ mod glue {
                         }
                         continue;
                     }
-                    l.lines.push((m.kind, m.at, m.text));
+                    l.lines.push((m.kind, at, m.text));
                     if done {
                         streams::close(id);
                         l.id = None;
@@ -2742,6 +2746,7 @@ mod glue {
             let got = match &r.proto {
                 Some(text) if text.trim().is_empty() => Err("Import or paste a .proto file in the Definition tab.".into()),
                 Some(text) => grpc::compile(text),
+                None if r.url.trim().is_empty() => Err("Type the server's address first, then use server reflection.".into()),
                 None => reflect(&c.resolved(self.env()), r),
             };
             // A new schema may not have the method chosen: the first one it has.
@@ -3251,7 +3256,7 @@ mod glue {
                 let env = (!self.environments.is_empty()).then(|| {
                     let options = std::iter::once(NO_ENV.to_owned()).chain(self.environments.iter().map(|e| e.name.clone())).collect();
                     let selected = if self.env().is_none() { NO_ENV.to_owned() } else { self.environment.clone() };
-                    Node::row(vec![Node::Select { id: "environment".into(), label: String::new(), options, selected: Some(selected), colors: vec![], search: true }])
+                    Node::row(vec![Node::Select { id: "environment".into(), label: String::new(), options, selected: Some(selected), colors: vec![], search: true, note: String::new(), actions: vec![] }])
                 });
                 main.push(bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 12., full_width: true, ..Style::default() }, std::iter::once(bx(Style { grow: true, ..Style::default() }, vec![tabs], None, "")).chain(env).collect(), None, ""));
             }
@@ -3474,7 +3479,7 @@ mod glue {
                 Kind::Mqtt => Node::text("MQTT", TextStyle::Mono),
                 Kind::Amqp => Node::text("AMQP", TextStyle::Mono),
                 Kind::Kafka => Node::text("KAFKA", TextStyle::Mono),
-                Kind::Http => Node::Select { id: "method".into(), label: String::new(), options: model::METHODS.map(String::from).to_vec(), selected: Some(r.method.clone()), colors: model::METHODS.map(method_color).to_vec(), search: false },
+                Kind::Http => Node::Select { id: "method".into(), label: String::new(), options: model::METHODS.map(String::from).to_vec(), selected: Some(r.method.clone()), colors: model::METHODS.map(method_color).to_vec(), search: false, note: String::new(), actions: vec![] },
             };
             let conn = self.current().and_then(|o| self.live.iter().find(|(l, _)| *l == o)).map(|(_, l)| l);
             let connected = conn.is_some_and(|l| l.id.is_some());
@@ -3492,26 +3497,10 @@ mod glue {
                 _ if self.current().is_some_and(|o| self.sending.iter().any(|(s, ..)| *s == o)) => ("https://api.example.com/users", "Cancel"),
                 _ => ("https://api.example.com/users", "Send"),
             };
-            main.push(Node::row(vec![
-                method,
-                Node::Form {
-                    id: "send".into(),
-                    fields: vec![Field { placeholder: placeholder.into(), ..field("url", "", &r.url) }],
-                    submit: submit.into(),
-                    inline: true,
-                    change: Some("url".into()),
-                },
-            ]
-            .into_iter()
-            // As Postman's; the tab's dot says when there is something to save.
-            .chain(std::iter::once(framed("save", "save-ask", "Save", false)))
-            // ponytail: no snippet for gRPC; a grpcurl line would be the one to add.
-            .chain((!matches!(r.kind, Kind::Grpc | Kind::SocketIo | Kind::Mqtt | Kind::Amqp | Kind::Kafka)).then(|| framed("code", "code-open", "Generate code", self.coding)))
-            .collect()));
-            // gRPC's method, from the schema, under the address.
+            // gRPC's method, from the schema, picked where HTTP's method is; the
+            // list ends with where to load the methods from.
             let pool = (r.kind == Kind::Grpc).then(|| self.pools.get(&pool_key(r))).flatten();
-            if r.kind == Kind::Grpc {
-                let loaded = matches!(pool, Some(Ok(_)));
+            let rpc_pick = (r.kind == Kind::Grpc).then(|| {
                 let mut options = match pool {
                     Some(Ok(p)) => grpc::methods(p),
                     _ => Vec::new(),
@@ -3519,18 +3508,29 @@ mod glue {
                 if !r.rpc.is_empty() && !options.contains(&r.rpc) {
                     options.insert(0, r.rpc.clone());
                 }
-                let mut line = Vec::new();
-                if !options.is_empty() {
-                    line.push(Node::Select { id: "rpc".into(), label: "Method".into(), options, selected: (!r.rpc.is_empty()).then(|| r.rpc.clone()), colors: vec![], search: false });
-                }
-                line.push(link(if loaded { "Reload methods" } else { "Load methods" }, "grpc-load"));
-                if loaded && !r.rpc.is_empty() {
-                    line.push(link("Use example message", "grpc-example"));
-                }
-                main.push(Node::row(line));
-                if let Some(Err(e)) = pool {
-                    main.push(Node::text(e.clone(), TextStyle::Error));
-                }
+                let actions = vec![
+                    SelectAction { id: "proto-file".into(), label: "Import .proto file".into(), hint: "Read the methods from a file on this computer.".into(), file: true },
+                    SelectAction { id: "grpc-reflect".into(), label: "Use server reflection".into(), hint: "Ask the server at the address for its methods.".into(), file: false },
+                ];
+                let note = "Load the services and methods from a .proto file or the server.".into();
+                Node::Select { id: "rpc".into(), label: String::new(), search: !options.is_empty(), options, selected: (!r.rpc.is_empty()).then(|| r.rpc.clone()), colors: vec![], note, actions }
+            });
+            main.push(Node::row(std::iter::once(method).chain(rpc_pick).chain([
+                Node::Form {
+                    id: "send".into(),
+                    fields: vec![Field { placeholder: placeholder.into(), ..field("url", "", &r.url) }],
+                    submit: submit.into(),
+                    inline: true,
+                    change: Some("url".into()),
+                },
+            ])
+            // As Postman's; the tab's dot says when there is something to save.
+            .chain(std::iter::once(framed("save", "save-ask", "Save", false)))
+            // ponytail: no snippet for gRPC; a grpcurl line would be the one to add.
+            .chain((!matches!(r.kind, Kind::Grpc | Kind::SocketIo | Kind::Mqtt | Kind::Amqp | Kind::Kafka)).then(|| framed("code", "code-open", "Generate code", self.coding)))
+            .collect()));
+            if let Some(Err(e)) = pool {
+                main.push(Node::text(e.clone(), TextStyle::Error));
             }
             let count = |label: &str, n: usize| if n == 0 { label.to_owned() } else { format!("{label} ({n})") };
             let params = r.params();
@@ -3577,7 +3577,7 @@ mod glue {
                             _ => "The broker gets Basic auth's user name and password when connecting.",
                         }));
                     }
-                    left.push(Node::row(vec![Node::Select { id: "auth".into(), label: "Type".into(), options, selected: Some(r.auth.label().into()), colors: vec![], search: false }]));
+                    left.push(Node::row(vec![Node::Select { id: "auth".into(), label: "Type".into(), options, selected: Some(r.auth.label().into()), colors: vec![], search: false, note: String::new(), actions: vec![] }]));
                     match &r.auth {
                         Auth::Inherit => left.push(Node::text(format!("Uses the auth of {}: {}.", c.name, c.auth.label().to_lowercase()), TextStyle::Muted)),
                         a => auth_fields(&mut left, "auth-edit", a),
@@ -3630,7 +3630,12 @@ mod glue {
                 "schema" => self.schema_rows(&mut left, &r.url),
                 "message" if r.kind == Kind::Grpc => {
                     left.push(live("ws-message", vec![Field { multiline: true, wrap: true, code: true, ..field("body", "", &r.body) }]));
-                    left.extend(beautify.map(|b| Node::row(vec![b])));
+                    // The method's fields, filled with examples, next to Beautify.
+                    let example = matches!(pool, Some(Ok(_)) if !r.rpc.is_empty()).then(|| link("Example message", "grpc-example"));
+                    let tools: Vec<Node> = beautify.into_iter().chain(example).collect();
+                    if !tools.is_empty() {
+                        left.push(Node::row(tools));
+                    }
                     if let Some(Ok(p)) = pool.filter(|_| !r.rpc.is_empty()) {
                         if grpc::method(p, &r.rpc).is_ok_and(|m| m.is_client_streaming()) {
                             left.push(quiet("This method takes a stream: a JSON array sends each item as a message, in turn."));
@@ -3638,13 +3643,10 @@ mod glue {
                     }
                 }
                 "definition" => {
-                    let options = vec!["Server reflection".to_owned(), ".proto file".to_owned()];
-                    left.push(Node::Choice { id: "grpc-source".into(), options, selected: Some(if r.proto.is_some() { ".proto file" } else { "Server reflection" }.into()) });
                     match &r.proto {
-                        None => left.push(quiet("Asks the server for its methods, with this request's metadata and auth. The server must have reflection on.")),
+                        None => left.push(quiet("The methods come from the server's reflection, asked with this request's metadata and auth. To use a .proto file instead, import one from the method list.")),
                         Some(text) => {
-                            let import = Node::File { id: "proto-file".into(), label: "Import .proto file".into(), read: true, directory: false };
-                            left.push(Node::row(vec![import, quiet("One file. It may import Google's well-known types (google/protobuf/...); paste anything else it imports into it.")]));
+                            left.push(quiet("One file. It may import Google's well-known types (google/protobuf/...); paste anything else it imports into it."));
                             left.push(live("proto", vec![Field { multiline: true, wrap: true, code: true, ..field("proto", "", text) }]));
                         }
                     }
@@ -4012,7 +4014,7 @@ mod glue {
                 "auth" => {
                     main.push(Node::text("Requests whose auth is Inherit use this.", TextStyle::Muted));
                     let auths = model::AUTHS[1..].iter().map(|a| a.to_string()).collect();
-                    main.push(Node::row(vec![Node::Select { id: "collection-auth".into(), label: "Type".into(), options: auths, selected: Some(c.auth.label().into()), colors: vec![], search: false }]));
+                    main.push(Node::row(vec![Node::Select { id: "collection-auth".into(), label: "Type".into(), options: auths, selected: Some(c.auth.label().into()), colors: vec![], search: false, note: String::new(), actions: vec![] }]));
                     auth_fields(main, "collection-auth-edit", &c.auth);
                 }
                 "variables" => main.push(variable_pairs("collection-variables", &c.variables)),
@@ -4400,11 +4402,6 @@ mod glue {
                 "will-retain" => self.edit(|r| r.mqtt.will_retain = value == "Retained"),
                 "mqtt-subscribe" => self.mqtt_subscribe(),
                 "rpc" => self.edit(|r| r.rpc = value.to_owned()),
-                "grpc-load" => {
-                    if let Some(open) = self.current() {
-                        let _ = self.pool(open, true);
-                    }
-                }
                 "grpc-example" => {
                     let Some(open) = self.current() else { return };
                     let rpc = self.request(open).map(|(_, r)| r.rpc.clone()).unwrap_or_default();
@@ -4412,7 +4409,12 @@ mod glue {
                         self.edit(|r| r.body = grpc::example(&m));
                     }
                 }
-                "grpc-source" => self.edit(|r| r.proto = (value == ".proto file").then(|| r.proto.take().unwrap_or_default())),
+                "grpc-reflect" => {
+                    self.edit(|r| r.proto = None);
+                    if let Some(open) = self.current() {
+                        let _ = self.pool(open, true);
+                    }
+                }
                 "proto-file" => {
                     self.edit(|r| r.proto = Some(value.to_owned()));
                     if let Some(open) = self.current() {
@@ -4774,8 +4776,8 @@ mod glue {
                 let pre = id.trim_end_matches("-edit");
                 let password = o.grant == "password";
                 main.push(Node::row(vec![
-                    Node::Select { id: format!("{pre}-grant"), label: "Grant".into(), options: vec!["Client credentials".into(), "Password".into()], selected: Some(if password { "Password" } else { "Client credentials" }.into()), colors: vec![], search: false },
-                    Node::Select { id: format!("{pre}-client"), label: "Client sent".into(), options: vec!["As a Basic auth header".into(), "In the body".into()], selected: Some(if o.in_body { "In the body" } else { "As a Basic auth header" }.into()), colors: vec![], search: false },
+                    Node::Select { id: format!("{pre}-grant"), label: "Grant".into(), options: vec!["Client credentials".into(), "Password".into()], selected: Some(if password { "Password" } else { "Client credentials" }.into()), colors: vec![], search: false, note: String::new(), actions: vec![] },
+                    Node::Select { id: format!("{pre}-client"), label: "Client sent".into(), options: vec!["As a Basic auth header".into(), "In the body".into()], selected: Some(if o.in_body { "In the body" } else { "As a Basic auth header" }.into()), colors: vec![], search: false, note: String::new(), actions: vec![] },
                 ]));
                 let mut fields = vec![field("token_url", "Token URL", &o.token_url), field("client_id", "Client ID", &o.client_id), Field { secret: true, reveal: true, ..field("client_secret", "Client secret", &o.client_secret) }, field("scope", "Scope", &o.scope)];
                 if password {
