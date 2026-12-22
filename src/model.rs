@@ -158,6 +158,28 @@ fn is_zero(n: &u8) -> bool {
     *n == 0
 }
 
+/// A Kafka request's record, beyond its topic, value and headers, and how it consumes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Kafka {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    /// A partition's number; empty picks one by the key, or in turn without one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub partition: String,
+    /// Sent without waiting for the broker to say it has the record (acks=0).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_acks: bool,
+    /// Consumes from each partition's first record, not from now on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_start: bool,
+}
+
+impl Kafka {
+    pub fn is_default(&self) -> bool {
+        *self == Kafka::default()
+    }
+}
+
 /// How an MQTT request connects, and the message the broker sends for it should it drop.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Mqtt {
@@ -427,9 +449,11 @@ pub enum Kind {
     Mqtt,
     /// RabbitMQ's AMQP 0-9-1: queues consumed from, exchanges published to.
     Amqp,
+    /// Kafka's topics: records produced to, and consumed from.
+    Kafka,
 }
 
-pub const KINDS: [&str; 8] = ["HTTP", "GraphQL", "WebSocket", "SSE", "gRPC", "Socket.IO", "MQTT", "RabbitMQ"];
+pub const KINDS: [&str; 9] = ["HTTP", "GraphQL", "WebSocket", "SSE", "gRPC", "Socket.IO", "MQTT", "RabbitMQ", "Kafka"];
 
 impl Kind {
     pub fn label(self) -> &'static str {
@@ -437,12 +461,12 @@ impl Kind {
     }
 
     pub fn from_label(label: &str) -> Kind {
-        [Kind::Http, Kind::Graphql, Kind::Websocket, Kind::Sse, Kind::Grpc, Kind::SocketIo, Kind::Mqtt, Kind::Amqp][KINDS.iter().position(|k| *k == label).unwrap_or(0)]
+        [Kind::Http, Kind::Graphql, Kind::Websocket, Kind::Sse, Kind::Grpc, Kind::SocketIo, Kind::Mqtt, Kind::Amqp, Kind::Kafka][KINDS.iter().position(|k| *k == label).unwrap_or(0)]
     }
 
     /// Opened with Connect, not sent with Send.
     pub fn streams(self) -> bool {
-        matches!(self, Kind::Websocket | Kind::Sse | Kind::SocketIo | Kind::Mqtt | Kind::Amqp)
+        matches!(self, Kind::Websocket | Kind::Sse | Kind::SocketIo | Kind::Mqtt | Kind::Amqp | Kind::Kafka)
     }
 }
 
@@ -500,10 +524,10 @@ pub struct Request {
     /// gRPC's method, as package.Service/Method.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rpc: String,
-    /// Socket.IO's event, MQTT's topic, or AMQP's routing key, to send to.
+    /// Socket.IO's event, MQTT's or Kafka's topic, or AMQP's routing key, to send to.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub event: String,
-    /// MQTT's topic filters to subscribe to, or AMQP's queues to consume from, one a line.
+    /// MQTT's topic filters to subscribe to, AMQP's queues or Kafka's topics to consume from, one a line.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub subscribe: String,
     /// MQTT: the broker keeps what is published for later subscribers.
@@ -518,6 +542,9 @@ pub struct Request {
     /// MQTT: how it connects, and its last will.
     #[serde(default, skip_serializing_if = "Mqtt::is_default")]
     pub mqtt: Mqtt,
+    /// Kafka: the record's key and partition, its acks, and where consuming starts.
+    #[serde(default, skip_serializing_if = "Kafka::is_default")]
+    pub kafka: Kafka,
     /// gRPC's schema from the text of a .proto file; none asks the server by reflection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proto: Option<String>,
@@ -572,6 +599,7 @@ impl Request {
             exchange: String::new(),
             qos: 0,
             mqtt: Mqtt::default(),
+            kafka: Kafka::default(),
             proto: None,
         }
     }
