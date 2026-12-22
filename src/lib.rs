@@ -12,9 +12,11 @@ pub mod graphql;
 pub mod grpc;
 pub mod import;
 pub mod model;
+pub mod mqtt;
 pub mod postman;
 pub mod script;
 pub mod snippet;
+pub mod socketio;
 
 /// Whether keys read as ⌘: the host does not say the platform, so a home
 /// like Windows' (C:\…) or Linux's (/home, /root) means Ctrl, the rest a Mac.
@@ -140,6 +142,32 @@ mod glue {
         lines: Vec<(String, u32, String)>,
         /// When connecting began, for the time of what we send.
         started: Option<std::time::Instant>,
+        /// For Socket.IO: the namespace, and the ack id of the next event sent.
+        sio: Option<(String, u32)>,
+        /// For MQTT: what the broker sent that is not a whole packet yet, and more.
+        mqtt: Option<Mqtt>,
+    }
+
+    struct Mqtt {
+        buf: Vec<u8>,
+        /// The topic filters subscribed to on connecting, and the last SUBSCRIBE's.
+        filters: Vec<String>,
+        /// When we last sent, for the keep-alive ping.
+        last: std::time::Instant,
+        next_id: u16,
+    }
+
+    /// Seconds MQTT's broker waits on a quiet client; a ping goes before.
+    const KEEP_ALIVE: u16 = 30;
+
+    fn b64(bytes: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    /// The topic filters typed, one a line.
+    fn filters(text: &str) -> Vec<String> {
+        text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
     }
 
     impl Live {
@@ -405,6 +433,8 @@ mod glue {
             chip("new-ws", "cable", Token::Accent, "WebSocket"),
             chip("new-sse", "rss_feed", Token::Amber, "Event stream"),
             chip("new-grpc", "hub", Token::Accent, "gRPC"),
+            chip("new-socketio", "share", Token::Amber, "Socket.IO"),
+            chip("new-mqtt", "cloud", Token::Accent, "MQTT"),
         ];
         let (title, about) = if fresh {
             ("Send your first request", "Start a request, or bring your collections from Postman, Insomnia, Bruno or OpenAPI.")
@@ -413,7 +443,7 @@ mod glue {
         };
         let about = small(about, Token::Muted);
         let heading = bx(Style { gap: 6., align: Some(Place::Center), max_width: Some(360.), ..Style::default() }, vec![Node::Label { text: title.into(), style: Style { text_size: Some(TextSize::Sm), bold: true, text_color: Some(Token::Text), ..Style::default() }, marks: vec![] }, about], None, "");
-        let kinds = bx(Style { gap: 8., align: Some(Place::Center), ..Style::default() }, vec![small("Or start one by kind", Token::Muted), bx(Style { gap: 6., wrap: true, justify: Some(Place::Center), max_width: Some(460.), ..row.clone() }, kinds, None, "")], None, "");
+        let kinds = bx(Style { gap: 8., align: Some(Place::Center), ..Style::default() }, vec![small("Or start one by kind", Token::Muted), bx(Style { gap: 6., wrap: true, justify: Some(Place::Center), max_width: Some(640.), ..row.clone() }, kinds, None, "")], None, "");
         bx(
             Style { grow: true, full_width: true, gap: 18., align: Some(Place::Center), justify: Some(Place::Center), ..Style::default() },
             vec![
@@ -748,6 +778,8 @@ mod glue {
                     kind("new-ws", "cable", "WS", Token::Accent, "WebSocket"),
                     kind("new-sse", "rss_feed", "SSE", Token::Amber, "Event stream"),
                     kind("new-grpc", "hub", "gRPC", Token::Accent, "gRPC"),
+                    kind("new-socketio", "share", "SIO", Token::Amber, "Socket.IO"),
+                    kind("new-mqtt", "cloud", "MQTT", Token::Accent, "MQTT"),
                 ]);
             }
             items.extend([item("new-collection", "folder", "Collection", None), item("env-add", "layers", "Environment", None)]);
@@ -963,6 +995,8 @@ mod glue {
         if lines.is_empty() {
             let hint = match kind {
                 Kind::Websocket => "Press Connect, then send messages from the Message tab. What comes back shows here.",
+                Kind::SocketIo => "Press Connect, then emit events from the Message tab. The server's events show here.",
+                Kind::Mqtt => "Press Connect to subscribe to the topics in the Message tab. Messages on them show here.",
                 _ => "Press Connect to read the server's events here as they come.",
             };
             return vec![head, Node::text(hint, TextStyle::Muted)];
@@ -1020,6 +1054,8 @@ mod glue {
             Kind::Websocket => return ("WS", None),
             Kind::Sse => return ("SSE", None),
             Kind::Grpc => return ("gRPC", None),
+            Kind::SocketIo => return ("SIO", None),
+            Kind::Mqtt => return ("MQTT", None),
             Kind::Http => {}
         }
         match r.method.as_str() {
@@ -1052,6 +1088,8 @@ mod glue {
             Kind::Graphql => &["query", "variables", "schema", "headers", "auth", "scripts", "settings"],
             Kind::Websocket => &["message", "params", "headers", "auth"],
             Kind::Sse => &["params", "headers", "auth"],
+            Kind::SocketIo => &["message", "params", "headers", "auth"],
+            Kind::Mqtt => &["message", "auth"],
             Kind::Grpc => &["message", "headers", "auth", "definition", "settings"],
         }
     }
@@ -2042,7 +2080,24 @@ mod glue {
                 return;
             }
             let Some((c, r)) = self.request(open) else { return };
-            let wire = r.wire(&c.resolved(self.env()));
+            let mut wire = r.wire(&c.resolved(self.env()));
+            let sio = (r.kind == Kind::SocketIo).then(|| {
+                let (url, namespace) = wire.as_ref().map_or_else(|_| Default::default(), |w| crate::socketio::address(&w.url));
+                if let Ok(w) = &mut wire {
+                    w.url = url;
+                }
+                (namespace, 1)
+            });
+            // MQTT's user and password: the Auth tab's Basic, as the request's Authorization carries it.
+            let login = wire.as_ref().ok().and_then(|w| w.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("authorization")).and_then(|(_, v)| v.strip_prefix("Basic ")).and_then(|b| {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.decode(b.trim()).ok()
+            }).and_then(|b| String::from_utf8(b).ok()));
+            let mqtt = (r.kind == Kind::Mqtt).then(|| filters(&r.subscribe));
+            if let (Some(_), Ok(w)) = (&mqtt, &mut wire) {
+                w.url = crate::mqtt::address(&w.url);
+                w.headers.clear();
+            }
             let i = match self.live.iter().position(|(o, _)| *o == open) {
                 Some(i) => i,
                 None => {
@@ -2053,21 +2108,63 @@ mod glue {
             let l = &mut self.live[i].1;
             l.lines.clear();
             l.started = Some(std::time::Instant::now());
+            l.sio = sio;
+            l.mqtt = mqtt.map(|filters| Mqtt { buf: Vec::new(), filters, last: std::time::Instant::now(), next_id: 1 });
             let opened = wire.and_then(|w| {
                 let headers: Vec<http::Header> = w.headers.into_iter().map(|(name, value)| http::Header { name, value }).collect();
                 streams::open(&w.url, &headers)
             });
             match opened {
-                Ok(id) => l.id = Some(id),
+                Ok(id) => {
+                    l.id = Some(id);
+                    // CONNECT goes at once: Portix sends it as soon as the connection is up.
+                    if l.mqtt.is_some() {
+                        let mut bytes = [0u8; 4];
+                        let _ = getrandom::getrandom(&mut bytes);
+                        let client = format!("portix-{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                        let login = login.as_deref().map(|l| l.split_once(':').unwrap_or((l, "")));
+                        if let Err(e) = streams::send(id, &b64(&crate::mqtt::connect(&client, login, KEEP_ALIVE))) {
+                            l.lines.push(("error".into(), 0, e));
+                        }
+                    }
+                }
+                // Before Portix 0.1.24 there are no TCP connections, and it says so in its own words.
+                Err(e) if l.mqtt.is_some() && (e.contains("may not connect") || e.contains("is not a ws://")) => l.lines.push(("error".into(), 0, "MQTT needs Portix 0.1.24 or later.".into())),
                 Err(e) => l.lines.push(("error".into(), 0, e)),
+            }
+        }
+
+        /// Subscribes the open MQTT connection to the Message tab's topics.
+        fn mqtt_subscribe(&mut self) {
+            let Some(open) = self.current() else { return };
+            let wanted = self.request(open).map(|(_, r)| filters(&r.subscribe)).unwrap_or_default();
+            let Some((_, l)) = self.live.iter_mut().find(|(o, l)| *o == open && l.id.is_some()) else { return };
+            let (Some(id), Some(m)) = (l.id, l.mqtt.as_mut()) else { return };
+            if wanted.is_empty() {
+                self.notice = Some(("Type a topic to subscribe to first.".into(), true));
+                return;
+            }
+            let packet = crate::mqtt::subscribe(m.next_id, &wanted);
+            m.next_id = m.next_id.wrapping_add(1).max(1);
+            m.filters = wanted;
+            m.last = std::time::Instant::now();
+            if let Err(e) = streams::send(id, &b64(&packet)) {
+                let at = l.ms();
+                l.lines.push(("error".into(), at, e));
             }
         }
 
         /// Sends the Message tab's text on the open WebSocket.
         fn ws_send(&mut self) {
             let Some(open) = self.current() else { return };
-            let text = self.request(open).map(|(_, r)| r.body.clone()).unwrap_or_default();
-            if text.is_empty() {
+            let (text, event) = self.request(open).map(|(_, r)| (r.body.clone(), r.event.trim().to_owned())).unwrap_or_default();
+            let kind = self.request(open).map(|(_, r)| r.kind);
+            let retain = self.request(open).is_some_and(|(_, r)| r.retain);
+            if kind == Some(Kind::Mqtt) && event.is_empty() {
+                self.notice = Some(("Type the topic to publish on first.".into(), true));
+                return;
+            }
+            if text.is_empty() && !matches!(kind, Some(Kind::SocketIo | Kind::Mqtt)) {
                 self.notice = Some(("Type a message to send first.".into(), true));
                 return;
             }
@@ -2076,8 +2173,26 @@ mod glue {
                 return;
             };
             let at = l.ms();
-            match streams::send(l.id.unwrap_or_default(), &text) {
-                Ok(()) => l.lines.push(("sent".into(), at, text)),
+            // Socket.IO's event without a name is `message`, as its `send()` makes it.
+            let (frame, shown) = match &mut l.sio {
+                _ if l.mqtt.is_some() => {
+                    if let Some(m) = &mut l.mqtt {
+                        m.last = std::time::Instant::now();
+                    }
+                    let shown = format!("{event}{}:{}", if retain { " (retained)" } else { "" }, if text.trim().is_empty() { String::new() } else { format!(" {}", text.trim()) });
+                    (b64(&crate::mqtt::publish(&event, text.as_bytes(), retain)), shown)
+                }
+                Some((namespace, ack)) => {
+                    let event = if event.is_empty() { "message".to_owned() } else { event };
+                    let frame = crate::socketio::emit(namespace, *ack, &event, &text);
+                    let shown = format!("{event} (ack {ack}):{}", if text.trim().is_empty() { String::new() } else { format!(" {}", text.trim()) });
+                    *ack += 1;
+                    (frame, shown)
+                }
+                None => (text.clone(), text),
+            };
+            match streams::send(l.id.unwrap_or_default(), &frame) {
+                Ok(()) => l.lines.push(("sent".into(), at, shown)),
                 Err(e) => l.lines.push(("error".into(), at, e)),
             }
         }
@@ -2132,8 +2247,84 @@ mod glue {
             let mut wait = 300;
             for (_, l) in &mut self.live {
                 let Some(id) = l.id else { continue };
+                // MQTT's keep-alive: a ping when nothing went for two thirds of it.
+                if let Some(q) = &mut l.mqtt
+                    && q.last.elapsed().as_secs() >= u64::from(KEEP_ALIVE) * 2 / 3
+                {
+                    q.last = std::time::Instant::now();
+                    let _ = streams::send(id, &b64(&crate::mqtt::PING));
+                }
                 for m in streams::take(id, wait) {
                     let done = matches!(m.kind.as_str(), "close" | "error");
+                    if let Some(q) = &mut l.mqtt
+                        && matches!(m.kind.as_str(), "open" | "bytes")
+                    {
+                        use base64::Engine;
+                        q.buf.extend(base64::engine::general_purpose::STANDARD.decode(&m.text).unwrap_or_default());
+                        let mut end = false;
+                        for read in crate::mqtt::take(&mut q.buf) {
+                            match read {
+                                crate::mqtt::Read::Connected => {
+                                    l.lines.push(("open".into(), m.at, "Connected to the broker".into()));
+                                    if !q.filters.is_empty() {
+                                        let packet = crate::mqtt::subscribe(q.next_id, &q.filters);
+                                        q.next_id = q.next_id.wrapping_add(1).max(1);
+                                        let _ = streams::send(id, &b64(&packet));
+                                    }
+                                }
+                                crate::mqtt::Read::Subscribed(taken) => {
+                                    let (ok, refused): (Vec<_>, Vec<_>) = q.filters.iter().zip(taken.iter().chain(std::iter::repeat(&true))).partition(|(_, t)| **t);
+                                    if !ok.is_empty() {
+                                        l.lines.push(("open".into(), m.at, format!("Subscribed to {}", ok.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>().join(", "))));
+                                    }
+                                    if !refused.is_empty() {
+                                        l.lines.push(("error".into(), m.at, format!("The broker refused {}", refused.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>().join(", "))));
+                                    }
+                                }
+                                crate::mqtt::Read::Message { topic, payload, retained, ack } => {
+                                    if let Some(ack) = ack {
+                                        let _ = streams::send(id, &b64(&ack));
+                                    }
+                                    l.lines.push(("event".into(), m.at, format!("{topic}{}: {payload}", if retained { " (retained)" } else { "" })));
+                                }
+                                crate::mqtt::Read::Line(k, t) => {
+                                    l.lines.push((k.into(), m.at, t));
+                                    end = true;
+                                }
+                                crate::mqtt::Read::Quiet => {}
+                            }
+                        }
+                        if end {
+                            streams::close(id);
+                            l.id = None;
+                            break;
+                        }
+                        continue;
+                    }
+                    // Socket.IO's handshake and pings are answered here; its events show as lines.
+                    if let Some((namespace, _)) = &l.sio
+                        && matches!(m.kind.as_str(), "open" | "text")
+                    {
+                        match crate::socketio::read(namespace, &m.text) {
+                            _ if m.kind == "open" => {}
+                            crate::socketio::Read::Answer(a) => {
+                                if let Err(e) = streams::send(id, &a) {
+                                    l.lines.push(("error".into(), m.at, e));
+                                }
+                            }
+                            // A refused namespace or the server leaving ends the connection too.
+                            crate::socketio::Read::Line(k, t) => {
+                                l.lines.push((k.into(), m.at, t));
+                                if matches!(k, "close" | "error") {
+                                    streams::close(id);
+                                    l.id = None;
+                                    break;
+                                }
+                            }
+                            crate::socketio::Read::Quiet => {}
+                        }
+                        continue;
+                    }
                     l.lines.push((m.kind, m.at, m.text));
                     if done {
                         streams::close(id);
@@ -2808,7 +2999,7 @@ mod glue {
                 main.push(Node::Steps { steps: Vec::new(), next: Some("stream-poll".into()) });
             }
             // The code snippet in a dialog, as Bruno's Generate code.
-            if let Some((c, r)) = coded.filter(|(_, r)| self.coding && r.kind != Kind::Grpc) {
+            if let Some((c, r)) = coded.filter(|(_, r)| self.coding && !matches!(r.kind, Kind::Grpc | Kind::SocketIo | Kind::Mqtt)) {
                 main.push(Node::Dialog { id: "code-dialog".into(), title: "Generate code".into(), children: self.code_dialog(c, r), width: Some(880.) });
             }
             if let Some(ci) = self.dropping {
@@ -2984,6 +3175,8 @@ mod glue {
                 Kind::Websocket => Node::text("WS", TextStyle::Mono),
                 Kind::Sse => Node::text("SSE", TextStyle::Mono),
                 Kind::Grpc => Node::text("gRPC", TextStyle::Mono),
+                Kind::SocketIo => Node::text("SIO", TextStyle::Mono),
+                Kind::Mqtt => Node::text("MQTT", TextStyle::Mono),
                 Kind::Http => Node::Select { id: "method".into(), label: String::new(), options: model::METHODS.map(String::from).to_vec(), selected: Some(r.method.clone()), colors: model::METHODS.map(method_color).to_vec(), search: false },
             };
             let conn = self.current().and_then(|o| self.live.iter().find(|(l, _)| *l == o)).map(|(_, l)| l);
@@ -2991,6 +3184,8 @@ mod glue {
             let (placeholder, submit) = match r.kind {
                 Kind::Websocket => ("wss://echo.example.com", if connected { "Disconnect" } else { "Connect" }),
                 Kind::Sse => ("https://api.example.com/events", if connected { "Disconnect" } else { "Connect" }),
+                Kind::SocketIo => ("http://localhost:3000", if connected { "Disconnect" } else { "Connect" }),
+                Kind::Mqtt => ("mqtt://localhost:1883", if connected { "Disconnect" } else { "Connect" }),
                 Kind::Grpc => ("grpc://localhost:50051", "Send"),
                 // While it goes, a plain Cancel stands where Send was, as Postman's does.
                 _ if self.current().is_some_and(|o| self.sending.iter().any(|(s, ..)| *s == o)) => ("https://api.example.com/users", "Cancel"),
@@ -3010,7 +3205,7 @@ mod glue {
             // As Postman's; the tab's dot says when there is something to save.
             .chain(std::iter::once(framed("save", "save-ask", "Save", false)))
             // ponytail: no snippet for gRPC; a grpcurl line would be the one to add.
-            .chain((r.kind != Kind::Grpc).then(|| framed("code", "code-open", "Generate code", self.coding)))
+            .chain((!matches!(r.kind, Kind::Grpc | Kind::SocketIo | Kind::Mqtt)).then(|| framed("code", "code-open", "Generate code", self.coding)))
             .collect()));
             // gRPC's method, from the schema, under the address.
             let pool = (r.kind == Kind::Grpc).then(|| self.pools.get(&pool_key(r))).flatten();
@@ -3064,7 +3259,12 @@ mod glue {
             let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] }];
             match tab {
                 "auth" => {
-                    left.push(Node::row(vec![Node::Select { id: "auth".into(), label: "Type".into(), options: model::AUTHS.map(String::from).to_vec(), selected: Some(r.auth.label().into()), colors: vec![], search: false }]));
+                    // MQTT logs in with a user name and password only.
+                    let options = if r.kind == Kind::Mqtt { [0, 1, 3].map(|i| model::AUTHS[i].to_owned()).to_vec() } else { model::AUTHS.map(String::from).to_vec() };
+                    if r.kind == Kind::Mqtt {
+                        left.push(quiet("The broker gets Basic auth's user name and password when connecting."));
+                    }
+                    left.push(Node::row(vec![Node::Select { id: "auth".into(), label: "Type".into(), options, selected: Some(r.auth.label().into()), colors: vec![], search: false }]));
                     match &r.auth {
                         Auth::Inherit => left.push(Node::text(format!("Uses the auth of {}: {}.", c.name, c.auth.label().to_lowercase()), TextStyle::Muted)),
                         a => auth_fields(&mut left, "auth-edit", a),
@@ -3128,9 +3328,23 @@ mod glue {
                         }
                     }
                 }
+                "message" if r.kind == Kind::Mqtt => {
+                    let subscribe = Field { multiline: true, placeholder: "sensors/#".into(), ..field("subscribe", "Subscribe to, one topic a line", &r.subscribe) };
+                    left.push(live("ws-message", vec![subscribe]));
+                    left.push(Node::row(vec![Node::Button { id: "mqtt-subscribe".into(), label: "Subscribe".into(), primary: false }, quiet(if connected { "Subscribes now, as well as on connecting." } else { "Subscribed to on connecting." })]));
+                    let fields = vec![Field { placeholder: "sensors/kitchen".into(), ..field("event", "Topic", &r.event) }, Field { multiline: true, wrap: true, code: true, ..field("body", "Message, as text or JSON", &r.body) }];
+                    left.push(live("mqtt-message", fields));
+                    let retain = Node::Choice { id: "mqtt-retain".into(), options: vec!["Not retained".into(), "Retained".into()], selected: Some(if r.retain { "Retained" } else { "Not retained" }.into()) };
+                    left.push(Node::row(vec![Node::Button { id: "ws-send".into(), label: "Publish".into(), primary: connected }, retain]));
+                }
                 "message" => {
-                    left.push(live("ws-message", vec![Field { multiline: true, wrap: true, code: true, ..field("body", "", &r.body) }]));
-                    left.push(Node::row(vec![Node::Button { id: "ws-send".into(), label: "Send message".into(), primary: connected }]));
+                    let sio = r.kind == Kind::SocketIo;
+                    let mut fields = vec![Field { multiline: true, wrap: true, code: true, ..field("body", if sio { "Data, as JSON or text" } else { "" }, &r.body) }];
+                    if sio {
+                        fields.insert(0, Field { placeholder: "message".into(), ..field("event", "Event", &r.event) });
+                    }
+                    left.push(live("ws-message", fields));
+                    left.push(Node::row(vec![Node::Button { id: "ws-send".into(), label: if sio { "Emit" } else { "Send message" }.into(), primary: connected }]));
                 }
                 _ => left.push(pairs("params", &params, "Key")),
             }
@@ -3604,6 +3818,8 @@ mod glue {
                 "new-ws" => self.new_request(Kind::Websocket),
                 "new-sse" => self.new_request(Kind::Sse),
                 "new-grpc" => self.new_request(Kind::Grpc),
+                "new-socketio" => self.new_request(Kind::SocketIo),
+                "new-mqtt" => self.new_request(Kind::Mqtt),
                 "find" => self.find = value.to_owned(),
                 "find-clear" => self.find.clear(),
                 "example-url" => self.edit_example(|x| x.url = text("url")),
@@ -3794,7 +4010,22 @@ mod glue {
                         self.send();
                     }
                 }
-                "ws-message" => self.edit(|r| r.body = text("body")),
+                "ws-message" => self.edit(|r| {
+                    if r.kind == Kind::Mqtt {
+                        r.subscribe = text("subscribe");
+                        return;
+                    }
+                    r.body = text("body");
+                    if r.kind == Kind::SocketIo {
+                        r.event = text("event");
+                    }
+                }),
+                "mqtt-message" => self.edit(|r| {
+                    r.event = text("event");
+                    r.body = text("body");
+                }),
+                "mqtt-retain" => self.edit(|r| r.retain = value == "Retained"),
+                "mqtt-subscribe" => self.mqtt_subscribe(),
                 "rpc" => self.edit(|r| r.rpc = value.to_owned()),
                 "grpc-load" => {
                     if let Some(open) = self.current() {
