@@ -3470,15 +3470,17 @@ mod glue {
             let generated = model::DYNAMIC.iter().map(|(k, v)| Pair { key: (*k).into(), value: format!("{v}, new on each send"), on: true, secret: None }).collect();
             main.push(Node::Variables { values: generated, scope: "Generated".into(), change: None });
             // The address bar: method, url, Send. The tab names the request; Rename edits it.
+            // Each kind's tag in its own colour, as its icon has, as HTTP's methods have theirs.
+            let tag = |t: &str| Node::Label { text: t.into(), style: Style { mono: true, text_color: kind_icon(r.kind).map(|(_, c)| c), ..Style::default() }, marks: vec![] };
             let method = match r.kind {
-                Kind::Graphql => Node::text("POST", TextStyle::Mono),
-                Kind::Websocket => Node::text("WS", TextStyle::Mono),
-                Kind::Sse => Node::text("SSE", TextStyle::Mono),
-                Kind::Grpc => Node::text("gRPC", TextStyle::Mono),
-                Kind::SocketIo => Node::text("SIO", TextStyle::Mono),
-                Kind::Mqtt => Node::text("MQTT", TextStyle::Mono),
-                Kind::Amqp => Node::text("AMQP", TextStyle::Mono),
-                Kind::Kafka => Node::text("KAFKA", TextStyle::Mono),
+                Kind::Graphql => tag("POST"),
+                Kind::Websocket => tag("WS"),
+                Kind::Sse => tag("SSE"),
+                Kind::Grpc => tag("gRPC"),
+                Kind::SocketIo => tag("SIO"),
+                Kind::Mqtt => tag("MQTT"),
+                Kind::Amqp => tag("AMQP"),
+                Kind::Kafka => tag("KAFKA"),
                 Kind::Http => Node::Select { id: "method".into(), label: String::new(), options: model::METHODS.map(String::from).to_vec(), selected: Some(r.method.clone()), colors: model::METHODS.map(method_color).to_vec(), search: false, note: String::new(), actions: vec![] },
             };
             let conn = self.current().and_then(|o| self.live.iter().find(|(l, _)| *l == o)).map(|(_, l)| l);
