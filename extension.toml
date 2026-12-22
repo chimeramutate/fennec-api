@@ -1,13 +1,15 @@
 id = "api-client"
 name = "Portix API Client"
-version = "0.1.8"
+version = "0.1.9"
 schema_version = 1
 # Response timing needs Portix 0.1.19. With 0.1.20 the sidebar lays itself out as its
 # line is dragged and the keys work from anywhere on the page; with 0.1.23 the start
-# page's Cmd+O and Cmd+Shift+O open the file dialog. 0.1.19 still runs it.
+# page's Cmd+O and Cmd+Shift+O open the file dialog; with 0.1.24 MQTT and RabbitMQ
+# connect (they need its TCP connections) and tabs show each request's kind as an
+# icon and its method in colour. 0.1.19 still runs it.
 min_portix = "0.1.19"
 authors = ["Portix"]
-description = "Send HTTP and GraphQL requests and read the answers: status, time, headers and body, with images and pages previewed. Open WebSockets and server-sent event streams. Keep requests in collections with {{variables}}, run a collection's requests in turn with the Runner, and import from Postman, Insomnia, Bruno and OpenAPI."
+description = "Send HTTP and GraphQL requests and read the answers: status, time, headers and body, with images and pages previewed. Open WebSockets, server-sent event streams and Socket.IO, and publish and subscribe over MQTT and RabbitMQ. Keep requests in collections with {{variables}}, run a collection's requests in turn with the Runner, and import from Postman, Insomnia, Bruno and OpenAPI."
 repository = "https://github.com/chimeramutate/portix-api-client"
 
 [views.requests]
