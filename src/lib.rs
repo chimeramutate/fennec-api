@@ -51,6 +51,8 @@ mod glue {
     const JAR: &str = "cookies.json";
     /// Changes to saved requests not saved yet, so quitting Portix does not lose them.
     const UNSAVED: &str = "unsaved.json";
+    /// For each collection folder outside Portix's own: the SHA-256 of each script trusted to run.
+    const TRUSTED: &str = "trusted-scripts";
     /// The most of an answer's body shown; the rest is cut.
     const SHOWN: usize = 1 << 20;
     /// The most of a body put in the page to save or preview, in base64 a third more:
@@ -213,6 +215,10 @@ mod glue {
         dropping: Option<usize>,
         /// A collection just imported with scripts, asked about before they run.
         vetting: Option<usize>,
+        /// A collection in a folder of the user's whose scripts are asked about before they run.
+        trusting: Option<usize>,
+        /// `TRUSTED`, by folder.
+        trusted: HashMap<String, Vec<String>>,
         /// The collection whose Share dialog is open.
         sharing: Option<usize>,
         /// The format the Share dialog exports in, one of `export::FORMATS`' labels.
@@ -699,6 +705,8 @@ mod glue {
             notice: None,
             dropping: None,
             vetting: None,
+            trusting: None,
+            trusted: HashMap::new(),
             sharing: None,
             share_format: "Postman",
             coding: false,
@@ -1308,6 +1316,7 @@ mod glue {
             self.code_lang = storage::get(LANG).filter(|l| snippet::LANGS.contains(&l.as_str())).unwrap_or_else(|| snippet::LANGS[0].into());
             self.environments = files::read(ENVS).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
             self.environment = storage::get(ENV).unwrap_or_default();
+            self.trusted = serde_json::from_str(&storage::get(TRUSTED).unwrap_or_default()).unwrap_or_default();
             let json = |name| files::read(name).ok().flatten().unwrap_or_default();
             self.history = serde_json::from_str(&json(HISTORY)).unwrap_or_default();
             self.jar = serde_json::from_str(&json(JAR)).unwrap_or_default();
@@ -1458,6 +1467,32 @@ mod glue {
         /// Whether collection `ci` lives in the extension's own folder, not one of the user's.
         fn in_home(&self, ci: usize) -> bool {
             !self.home.is_empty() && self.collections.get(ci).is_some_and(|(d, _)| d.starts_with(&format!("{}/", self.home)))
+        }
+
+        /// How many of the scripts `r` runs in collection `ci` came into its folder from
+        /// outside Portix and are not trusted yet: a git pull or another app may have put
+        /// them there. None in Portix's own folders, whose imports are asked about.
+        fn untrusted(&self, ci: usize, r: &Request) -> usize {
+            let Some((dir, c)) = self.collections.get(ci).filter(|_| !self.in_home(ci)) else { return 0 };
+            let known = self.trusted.get(dir).map_or(&[][..], |t| &t[..]);
+            c.scripts(r, false).into_iter().chain(c.scripts(r, true)).filter(|s| !s.trim().is_empty() && !known.contains(&auth::sha256(s.as_bytes()))).count()
+        }
+
+        /// Trusts the scripts of collection `ci` now there, its unsaved changes' included, and
+        /// `typed` besides; the ones that are gone are forgotten. With `all` false only the
+        /// ones trusted before stay trusted, so typing in one script trusts no other.
+        fn trust(&mut self, ci: usize, typed: Option<&str>, all: bool) {
+            let Some((dir, c)) = self.collections.get(ci).filter(|_| !self.in_home(ci)) else { return };
+            let work = self.work.iter().filter(|(o, _)| matches!(o, Open::Request(x, _) if *x == ci)).flat_map(|(_, w)| [w.pre_script.as_str(), w.post_script.as_str()]);
+            let before = self.trusted.get(dir).cloned().unwrap_or_default();
+            let mut now: Vec<String> = c.all_scripts().into_iter().chain(work).map(|s| auth::sha256(s.as_bytes())).filter(|h| all || before.contains(h)).collect();
+            now.extend(typed.filter(|s| !s.trim().is_empty()).map(|s| auth::sha256(s.as_bytes())));
+            now.sort();
+            now.dedup();
+            self.trusted.insert(dir.clone(), now);
+            if let Err(e) = storage::set(TRUSTED, &serde_json::to_string(&self.trusted).unwrap_or_default()) {
+                self.notice = Some((format!("Could not save: {e}"), true));
+            }
         }
 
         /// A new collection, in a folder of its own.
@@ -2081,6 +2116,9 @@ mod glue {
             if !matches!(r.kind, Kind::Http | Kind::Graphql) {
                 return None;
             }
+            if let Some(e) = self.refused(open) {
+                return Some(Err(e));
+            }
             if let Err(e) = self.token(open, false) {
                 return Some(Err(e));
             }
@@ -2139,8 +2177,23 @@ mod glue {
             got
         }
 
+        /// Why `open` is not sent: it runs scripts that came into its collection's folder
+        /// from outside Portix and are not trusted yet. It asks about them. Every way out,
+        /// waiting or not, Send or the Runner, goes through here.
+        fn refused(&mut self, open: Open) -> Option<String> {
+            let Open::Request(ci, _) = open else { return None };
+            let n = self.untrusted(ci, self.request(open)?.1);
+            (n > 0).then(|| {
+                self.trusting = Some(ci);
+                format!("Not sent: it runs {n} script{} from its collection's folder that you have not trusted yet.", if n == 1 { "" } else { "s" })
+            })
+        }
+
         /// Sends the request `open` shows, with its scripts, and keeps it in the history; none when it is not a request.
         fn send_one(&mut self, open: Open) -> Option<Result<Answer, String>> {
+            if let Some(e) = self.refused(open) {
+                return Some(Err(e));
+            }
             if let Err(e) = self.token(open, false) {
                 return Some(Err(e));
             }
@@ -2455,6 +2508,10 @@ mod glue {
             let _ = if home { folders::remove(&old) } else { write_tree(&old, &was, &[]) };
             self.disk.insert(dir.clone(), files);
             self.collections[ci].0 = dir.clone();
+            // They were in Portix's own folder, where their import was asked about.
+            if home {
+                self.trust(ci, None, true);
+            }
             self.sync_secrets();
             self.notice = Some(match self.save_list() {
                 Ok(()) => (format!("Moved to the folder {}.", folder_name(&dir)), false),
@@ -2703,6 +2760,16 @@ mod glue {
                         if n == 1 { "" } else { "s" }
                     ),
                     confirm: "Remove scripts".into(),
+                });
+            }
+            if let Some((dir, c)) = self.trusting.and_then(|ci| self.collections.get(ci)) {
+                main.push(Node::Confirm {
+                    id: "trust".into(),
+                    title: format!("Run the scripts of {}?", c.name),
+                    text: format!(
+                        "Scripts came into its folder, {dir}, from outside Portix, such as by a git pull, or changed there. They run on every Send, can read the environment's variables, tokens included, and can send them anywhere. Trust them only if you know who wrote them; until then, requests that run them are not sent."
+                    ),
+                    confirm: "Trust scripts".into(),
                 });
             }
             if let Some(e) = self.dropping_env.and_then(|i| self.environments.get(i)) {
@@ -3733,16 +3800,25 @@ mod glue {
                 "tab" => self.tab = ["params", "body", "headers", "auth", "scripts", "query", "variables", "schema", "settings", "message", "definition"].into_iter().find(|t| *t == value).unwrap_or("params"),
                 "answer" => self.answer_tab = ["headers", "tests", "cookies", "preview"].into_iter().find(|t| *t == value).unwrap_or("body"),
                 "script-phase" => self.script_phase = if value == "Post-response" { "post" } else { "pre" },
-                "pre-script" => self.edit(|r| r.pre_script = text("script")),
-                "post-script" => self.edit(|r| r.post_script = text("script")),
-                "collection-pre-script" => self.edit_collection(|c| c.pre_script = text("script")),
-                "folder-pre-script" | "folder-post-script" => {
-                    let Some(Open::Folder(ci, fi)) = self.current() else { return };
-                    let Some(f) = self.collections.get_mut(ci).and_then(|(_, c)| c.folders.get_mut(fi)) else { return };
-                    *(if id == "folder-pre-script" { &mut f.pre_script } else { &mut f.post_script }) = text("script");
-                    self.save(ci);
+                // What the user types is theirs, so it is trusted as it is typed; no other script is.
+                "pre-script" | "post-script" | "collection-pre-script" | "collection-post-script" | "folder-pre-script" | "folder-post-script" => {
+                    let typed = text("script");
+                    match id {
+                        "pre-script" => self.edit(|r| r.pre_script = typed.clone()),
+                        "post-script" => self.edit(|r| r.post_script = typed.clone()),
+                        "collection-pre-script" => self.edit_collection(|c| c.pre_script = typed.clone()),
+                        "collection-post-script" => self.edit_collection(|c| c.post_script = typed.clone()),
+                        _ => {
+                            let Some(Open::Folder(ci, fi)) = self.current() else { return };
+                            let Some(f) = self.collections.get_mut(ci).and_then(|(_, c)| c.folders.get_mut(fi)) else { return };
+                            *(if id == "folder-pre-script" { &mut f.pre_script } else { &mut f.post_script }) = typed.clone();
+                            self.save(ci);
+                        }
+                    }
+                    if let Some(ci) = self.collection_index() {
+                        self.trust(ci, Some(&typed), false);
+                    }
                 }
-                "collection-post-script" => self.edit_collection(|c| c.post_script = text("script")),
                 "tree-menu" => {
                     let id = form["item"].as_str().unwrap_or_default();
                     match (self.item(id), form["action"].as_str().unwrap_or_default()) {
@@ -3943,6 +4019,17 @@ mod glue {
                             o => o,
                         });
                         self.save_envs();
+                    }
+                }
+                "trust" => {
+                    if let Some(ci) = self.trusting.take().filter(|ci| *ci < self.collections.len()) {
+                        let name = self.collections[ci].1.name.clone();
+                        self.notice = Some(if value == "yes" {
+                            self.trust(ci, None, true);
+                            (format!("Trusted the scripts of {name}. Send again to run them."), false)
+                        } else {
+                            (format!("The scripts of {name} are not trusted, so requests that run them are not sent."), false)
+                        });
                     }
                 }
                 "vet" => {
