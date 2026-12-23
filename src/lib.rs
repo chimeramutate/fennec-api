@@ -1601,14 +1601,9 @@ mod glue {
             for e in &mut self.environments {
                 fill_secrets(&format!("e/{}", e.name), &mut e.variables);
             }
-            // Changes not saved last time, onto the request they were made to if it is still there.
-            let kept: Vec<(String, usize, String, Request)> = serde_json::from_str(&json(UNSAVED)).unwrap_or_default();
-            for (dir, ri, name, w) in kept {
-                let ci = self.collections.iter().position(|(d, c)| *d == dir && c.requests.get(ri).is_some_and(|r| r.name == name));
-                if let Some(ci) = ci {
-                    self.work.push((Open::Request(ci, ri), w));
-                }
-            }
+            // Changes not saved are dropped with the session: a request opens as it was saved.
+            // Earlier versions kept them in a file; it goes.
+            let _ = files::remove(UNSAVED);
             self.kept = self.secret_vars();
             if moved {
                 // Their secrets move to the folder's keys, and the list names the folders.
@@ -1839,7 +1834,6 @@ mod glue {
             }
             if self.work.iter().any(|(o, _)| *o == gone) {
                 self.work.retain(|(o, _)| *o != gone);
-                self.keep_work();
             }
             self.closed.retain(|(o, _)| *o != gone);
             if !blank {
@@ -1938,7 +1932,6 @@ mod glue {
                 None if !same => self.work.push((open, r)),
                 None => {}
             }
-            self.keep_work();
         }
 
         /// Writes the changes of saved request `open` to its collection.
@@ -1950,22 +1943,6 @@ mod glue {
                 // Its name, folder and examples are the tree's: kept as they are now.
                 *r = Request { name: std::mem::take(&mut r.name), folder: std::mem::take(&mut r.folder), examples: std::mem::take(&mut r.examples), ..w };
                 self.save(ci);
-            }
-            self.keep_work();
-        }
-
-        /// Writes the changes not saved yet, each with where its request is, for the next start.
-        fn keep_work(&mut self) {
-            let kept: Vec<(&str, usize, &str, &Request)> = self
-                .work
-                .iter()
-                .filter_map(|(o, w)| match *o {
-                    Open::Request(ci, ri) => self.collections.get(ci).and_then(|(dir, c)| c.requests.get(ri).map(|r| (dir.as_str(), ri, r.name.as_str(), w))),
-                    _ => None,
-                })
-                .collect();
-            if let Err(e) = files::write(UNSAVED, &serde_json::to_string(&kept).unwrap_or_default()) {
-                self.notice = Some((format!("Could not keep the changes not saved: {e}"), true));
             }
         }
 
@@ -2045,7 +2022,6 @@ mod glue {
                     if let Some(mut w) = edits {
                         w.folder = at;
                         self.work.push((Open::Request(tci, self.collections[tci].1.requests.len() - 1), w));
-                        self.keep_work();
                     }
                     self.save(tci);
                 }
@@ -3586,13 +3562,8 @@ mod glue {
                         "definition" => "Definition".into(),
                         "headers" => count("Headers", r.headers.iter().filter(|h| h.on).count()),
                         "auth" => "Auth".into(),
-                        "will" if !r.mqtt.will_topic.trim().is_empty() => "Last Will \u{2022}".into(),
                         "will" => "Last Will".into(),
-                        "settings" if r.kind == Kind::Mqtt && (!r.mqtt.client_id.is_empty() || r.mqtt.keep_alive.is_some() || r.mqtt.keep_session) => "Settings \u{2022}".into(),
-                        "settings" if r.kind == Kind::Mqtt => "Settings".into(),
-                        "settings" if !r.settings.plain() => "Settings \u{2022}".into(),
                         "settings" => "Settings".into(),
-                        "scripts" if !r.pre_script.trim().is_empty() || !r.post_script.trim().is_empty() => "Scripts \u{2022}".into(),
                         "scripts" => "Scripts".into(),
                         "query" => "Query".into(),
                         "schema" => "Schema".into(),
@@ -4034,7 +4005,7 @@ mod glue {
             let tabs = vec![
                 Tab { id: "params".into(), label: count("Params", on(&params)), ..Tab::default() },
                 Tab { id: "headers".into(), label: count("Headers", on(&x.headers)), ..Tab::default() },
-                Tab { id: "body".into(), label: if x.body.is_empty() { "Body".into() } else { "Body \u{2022}".into() }, ..Tab::default() },
+                Tab { id: "body".into(), label: "Body".into(), ..Tab::default() },
             ];
             let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] }];
             left.push(match tab {
