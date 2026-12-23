@@ -878,25 +878,14 @@ mod tests {
     }
 
     #[test]
-    fn grpc_reads_as_each_tool_calls_it() {
+    fn grpc_reads_as_grpcurl() {
         let md = [h("authorization", "Bearer t")];
-        let call = |cs: bool, ss: bool, body: &'static str| Call { target: "localhost:50051", tls: false, verify: true, rpc: "hello.v1.Greeter/SayHello", metadata: &md, body, proto: None, input: Some("HelloRequest".into()), client_streams: cs, server_streams: ss };
-        let unary = call(false, false, r#"{"name":"a"}"#);
-        assert_eq!(grpc("grpcurl", &unary), "grpcurl -plaintext \\\n  -H 'authorization: Bearer t' \\\n  -d '{\n  \"name\": \"a\"\n}' \\\n  localhost:50051 'hello.v1.Greeter/SayHello'");
-        let go = grpc("Go - grpc-go", &unary);
-        assert!(go.contains("pb.NewGreeterClient(conn)") && go.contains("res, err := client.SayHello(ctx, req0)") && !go.contains("\"io\""), "{go}");
-        assert!(grpc("Node.js - grpc-js", &unary).contains("new proto.hello.v1.Greeter(\"localhost:50051\", grpc.credentials.createInsecure())"));
-        let py = grpc("Python - grpcio", &unary);
-        assert!(py.contains("import greeter_pb2_grpc") && py.contains("greeter_pb2.HelloRequest()") && py.contains("response = stub.SayHello(request, metadata=metadata)"), "{py}");
-        // Several messages go as a stream, and a stream back is read to its end.
-        let both = call(true, true, r#"[{"name":"a"},{"name":"b"}]"#);
-        assert!(grpc("Go - grpc-go", &both).contains("stream.CloseSend()\n  for {"));
-        assert!(grpc("Node.js - grpc-js", &both).contains("call.write({\n  \"name\": \"b\"\n});\ncall.end();"));
-        assert!(grpc("Python - grpcio", &both).contains("for response in stub.SayHello(iter(requests), metadata=metadata):"));
+        let call = |body: &'static str| Call { target: "localhost:50051", tls: false, verify: true, rpc: "hello.v1.Greeter/SayHello", metadata: &md, body, proto: None };
+        assert_eq!(grpc(&call(r#"{"name":"a"}"#)), "grpcurl -plaintext \\\n  -H 'authorization: Bearer t' \\\n  -d '{\n  \"name\": \"a\"\n}' \\\n  localhost:50051 'hello.v1.Greeter/SayHello'");
         // Over TLS with a certificate of the server's own, grpcurl skips the check.
-        let tls = Call { tls: true, verify: false, ..call(false, false, "{}") };
-        assert!(grpc("grpcurl", &tls).starts_with("grpcurl -insecure"));
-        assert!(grpc("grpcurl", &Call { rpc: "", ..call(false, false, "{}") }).starts_with("# Choose a method"));
+        let tls = Call { tls: true, verify: false, ..call("{}") };
+        assert!(grpc(&tls).starts_with("grpcurl -insecure"));
+        assert!(grpc(&Call { rpc: "", ..call("{}") }).starts_with("# Choose a method"));
     }
 
     #[test]
@@ -914,11 +903,10 @@ mod tests {
 }
 
 
-/// The languages a gRPC call is written in: grpcurl, then a client in each of the
-/// languages gRPC itself ships.
-pub const GRPC_LANGS: [&str; 4] = ["grpcurl", "Go - grpc-go", "Node.js - grpc-js", "Python - grpcio"];
+/// gRPC is written only as a grpcurl line.
+pub const GRPC_LANGS: [&str; 1] = ["grpcurl"];
 
-/// A gRPC call as the snippets need it.
+/// A gRPC call as the snippet needs it.
 pub struct Call<'a> {
     /// host:port, without a scheme.
     pub target: &'a str,
@@ -932,10 +920,6 @@ pub struct Call<'a> {
     pub body: &'a str,
     /// The .proto file the schema came from, when it came from one; none for reflection.
     pub proto: Option<&'a str>,
-    /// The request message's name from its package, as `Outer.Inner`, when the schema is known.
-    pub input: Option<String>,
-    pub client_streams: bool,
-    pub server_streams: bool,
 }
 
 impl Call<'_> {
@@ -953,10 +937,6 @@ impl Call<'_> {
         }
     }
 
-    fn input(&self) -> String {
-        self.input.clone().unwrap_or_else(|| format!("{}Request", self.parts().2))
-    }
-
     /// Each message to send, as JSON.
     fn messages(&self) -> Vec<serde_json::Value> {
         match serde_json::from_str::<serde_json::Value>(self.body) {
@@ -967,140 +947,32 @@ impl Call<'_> {
     }
 }
 
-/// The gRPC call in `lang`, one of `GRPC_LANGS`.
-pub fn grpc(lang: &str, c: &Call) -> String {
+/// The gRPC call as a grpcurl line.
+pub fn grpc(c: &Call) -> String {
     let (package, service, method) = c.parts();
     if method.is_empty() {
-        return note(lang, "Choose a method to call first.");
+        return note("grpcurl", "Choose a method to call first.");
     }
     let file = c.file();
     let messages = c.messages();
-    let streams = c.client_streams || messages.len() > 1;
-    match lang {
-        "Go - grpc-go" => {
-            let go_name = c.input().replace('.', "_");
-            let mut imports = vec!["\"context\"", "\"fmt\"", "\"log\""];
-            if c.server_streams {
-                imports.push("\"io\"");
-            }
-            if c.tls {
-                imports.push("\"crypto/tls\"");
-            }
-            imports.sort_unstable();
-            let mut libs = vec!["\"google.golang.org/grpc\""];
-            libs.push(if c.tls { "\"google.golang.org/grpc/credentials\"" } else { "\"google.golang.org/grpc/credentials/insecure\"" });
-            if !c.metadata.is_empty() {
-                libs.push("\"google.golang.org/grpc/metadata\"");
-            }
-            libs.push("\"google.golang.org/protobuf/encoding/protojson\"");
-            let mut out = format!(
-                "package main\n\nimport (\n{}\n\n{}\n\n  // The Go package protoc generates from {file}.\n  pb \"example.com/your/module/{}\"\n)\n\nfunc main() {{\n",
-                imports.iter().map(|i| format!("  {i}")).collect::<Vec<_>>().join("\n"),
-                libs.iter().map(|i| format!("  {i}")).collect::<Vec<_>>().join("\n"),
-                package.rsplit('.').next().filter(|p| !p.is_empty()).unwrap_or("pb"),
-            );
-            let creds = if c.tls { format!("credentials.NewTLS(&tls.Config{{{}}})", if c.verify { "" } else { "InsecureSkipVerify: true" }) } else { "insecure.NewCredentials()".into() };
-            out += &format!("  conn, err := grpc.NewClient({}, grpc.WithTransportCredentials({creds}))\n  if err != nil {{\n    log.Fatal(err)\n  }}\n  defer conn.Close()\n\n  client := pb.New{service}Client(conn)\n", q(c.target));
-            if c.metadata.is_empty() {
-                out += "  ctx := context.Background()\n";
-            } else {
-                out += &format!("  ctx := metadata.AppendToOutgoingContext(context.Background(),\n{}\n  )\n", c.metadata.iter().map(|(n, v)| format!("    {}, {},", q(&n.to_lowercase()), q(v))).collect::<Vec<_>>().join("\n"));
-            }
-            let one = |i: usize, v: &serde_json::Value| {
-                let raw = serde_json::to_string_pretty(v).unwrap_or_default();
-                let raw = if raw.contains('`') { q(&raw) } else { format!("`{}`", raw.replace('\n', "\n  ")) };
-                format!("\n  req{i} := &pb.{go_name}{{}}\n  if err := protojson.Unmarshal([]byte({raw}), req{i}); err != nil {{\n    log.Fatal(err)\n  }}\n")
-            };
-            let recv = "  for {\n    res, err := stream.Recv()\n    if err == io.EOF {\n      break\n    }\n    if err != nil {\n      log.Fatal(err)\n    }\n    fmt.Println(protojson.Format(res))\n  }\n";
-            match (streams, c.server_streams) {
-                (false, false) => out + &one(0, &messages[0]) + &format!("\n  res, err := client.{method}(ctx, req0)\n  if err != nil {{\n    log.Fatal(err)\n  }}\n  fmt.Println(protojson.Format(res))\n}}"),
-                (false, true) => out + &one(0, &messages[0]) + &format!("\n  stream, err := client.{method}(ctx, req0)\n  if err != nil {{\n    log.Fatal(err)\n  }}\n{recv}}}"),
-                (true, server) => {
-                    out += &format!("\n  stream, err := client.{method}(ctx)\n  if err != nil {{\n    log.Fatal(err)\n  }}\n");
-                    for (i, m) in messages.iter().enumerate() {
-                        out += &one(i, m);
-                        out += &format!("  if err := stream.Send(req{i}); err != nil {{\n    log.Fatal(err)\n  }}\n");
-                    }
-                    if server {
-                        out + "\n  stream.CloseSend()\n" + recv + "}"
-                    } else {
-                        out + "\n  res, err := stream.CloseAndRecv()\n  if err != nil {\n    log.Fatal(err)\n  }\n  fmt.Println(protojson.Format(res))\n}"
-                    }
-                }
-            }
-        }
-        "Node.js - grpc-js" => {
-            let path = if package.is_empty() { service.to_owned() } else { format!("{package}.{service}") };
-            let creds = if c.tls { "grpc.credentials.createSsl()" } else { "grpc.credentials.createInsecure()" };
-            let mut out = format!(
-                "const grpc = require(\"@grpc/grpc-js\");\nconst protoLoader = require(\"@grpc/proto-loader\");\n\n// {file}: {}\nconst definition = protoLoader.loadSync({}, {{ longs: String, enums: String, defaults: true, oneofs: true }});\nconst proto = grpc.loadPackageDefinition(definition);\n\nconst client = new proto.{path}({}, {creds});\n",
-                if c.proto.is_some() { "the .proto from the Definition tab." } else { "the server's .proto; Portix read its schema by reflection." },
-                q(&file),
-                q(c.target)
-            );
-            out += "const metadata = new grpc.Metadata();\n";
-            out += &c.metadata.iter().map(|(n, v)| format!("metadata.add({}, {});\n", q(&n.to_lowercase()), q(v))).collect::<String>();
-            let print = "console.log(JSON.stringify(response, null, 2))";
-            match (streams, c.server_streams) {
-                (false, false) => out + &format!("\nclient.{method}({}, metadata, (error, response) => {{\n  if (error) throw error;\n  {print};\n}});", lit(&messages[0], &JS, 0)),
-                (false, true) => out + &format!("\nconst call = client.{method}({}, metadata);\ncall.on(\"data\", (response) => {print});\ncall.on(\"error\", (error) => console.error(error));", lit(&messages[0], &JS, 0)),
-                (true, server) => {
-                    out += &if server { format!("\nconst call = client.{method}(metadata);\ncall.on(\"data\", (response) => {print});\ncall.on(\"error\", (error) => console.error(error));\n") } else { format!("\nconst call = client.{method}(metadata, (error, response) => {{\n  if (error) throw error;\n  {print};\n}});\n") };
-                    out += &messages.iter().map(|m| format!("call.write({});\n", lit(m, &JS, 0))).collect::<String>();
-                    out + "call.end();"
-                }
-            }
-        }
-        "Python - grpcio" => {
-            // protoc names the modules after the file, its folders as packages.
-            let stem = file.trim_end_matches(".proto");
-            let (folder, module) = stem.rsplit_once('/').unwrap_or(("", stem));
-            let import = |m: &str| if folder.is_empty() { format!("import {m}") } else { format!("from {} import {m}", folder.replace('/', ".")) };
-            let channel = if c.tls { format!("grpc.secure_channel({}, grpc.ssl_channel_credentials())", q(c.target)) } else { format!("grpc.insecure_channel({})", q(c.target)) };
-            let mut out = format!(
-                "import grpc\nfrom google.protobuf import json_format\n\n# {module}_pb2 and {module}_pb2_grpc are made from {file}:\n#   python -m grpc_tools.protoc -I. --python_out=. --grpc_python_out=. {file}\n{}\n{}\n\nchannel = {channel}\nstub = {module}_pb2_grpc.{service}Stub(channel)\n",
-                import(&format!("{module}_pb2")),
-                import(&format!("{module}_pb2_grpc"))
-            );
-            if c.tls && !c.verify {
-                out = out.replace(&format!("channel = {channel}"), &format!("# The server's own certificate: pass it as ssl_channel_credentials(root_certificates=...).\nchannel = {channel}"));
-            }
-            let make = |m: &serde_json::Value| format!("json_format.ParseDict({}, {module}_pb2.{}())", lit(m, &PY, 0), c.input());
-            out += &format!("metadata = [\n{}]\n\n", c.metadata.iter().map(|(n, v)| format!("    ({}, {}),\n", q(&n.to_lowercase()), q(v))).collect::<String>());
-            let sent = if streams {
-                out += &format!("requests = [\n{}\n]\n", messages.iter().map(|m| format!("    {}", make(m).replace('\n', "\n    "))).collect::<Vec<_>>().join(",\n"));
-                "iter(requests)"
-            } else {
-                out += &format!("request = {}\n", make(&messages[0]));
-                "request"
-            };
-            if c.server_streams {
-                out + &format!("\nfor response in stub.{method}({sent}, metadata=metadata):\n    print(json_format.MessageToJson(response))")
-            } else {
-                out + &format!("\nresponse = stub.{method}({sent}, metadata=metadata)\nprint(json_format.MessageToJson(response))")
-            }
-        }
-        _ => {
-            let mut out = String::new();
-            if c.proto.is_some() {
-                out += &format!("# {file}: the .proto from the Definition tab.\n");
-            }
-            out += "grpcurl";
-            if !c.tls {
-                out += " -plaintext";
-            } else if !c.verify {
-                out += " -insecure";
-            }
-            for (n, v) in c.metadata {
-                out += &format!(" \\\n  -H {}", shell(&format!("{}: {v}", n.to_lowercase())));
-            }
-            let data = messages.iter().map(|m| serde_json::to_string_pretty(m).unwrap_or_default()).collect::<Vec<_>>().join("\n");
-            out += &format!(" \\\n  -d {}", shell(&data));
-            if c.proto.is_some() {
-                out += &format!(" \\\n  -import-path . -proto {}", shell(&file));
-            }
-            out + &format!(" \\\n  {} {}", c.target, shell(&format!("{}{}{service}/{method}", package, if package.is_empty() { "" } else { "." })))
-        }
+    let mut out = String::new();
+    if c.proto.is_some() {
+        out += &format!("# {file}: the .proto from the Definition tab.\n");
     }
+    out += "grpcurl";
+    if !c.tls {
+        out += " -plaintext";
+    } else if !c.verify {
+        out += " -insecure";
+    }
+    for (n, v) in c.metadata {
+        out += &format!(" \\\n  -H {}", shell(&format!("{}: {v}", n.to_lowercase())));
+    }
+    let data = messages.iter().map(|m| serde_json::to_string_pretty(m).unwrap_or_default()).collect::<Vec<_>>().join("\n");
+    out += &format!(" \\\n  -d {}", shell(&data));
+    if c.proto.is_some() {
+        out += &format!(" \\\n  -import-path . -proto {}", shell(&file));
+    }
+    out + &format!(" \\\n  {} {}", c.target, shell(&format!("{}{}{service}/{method}", package, if package.is_empty() { "" } else { "." })))
 }
 
