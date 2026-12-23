@@ -52,6 +52,7 @@ mod glue {
     const SIDEBAR: &str = "sidebar";
     /// The language Code snippet shows, kept between runs.
     const LANG: &str = "snippet-lang";
+    const GRPC_LANG: &str = "snippet-grpc-lang";
     /// The tree's collections, folders and requests closed, by where they are rather than their place in the list.
     const FOLDS: &str = "closed";
     /// The requests sent, newest first, and how many are kept.
@@ -270,6 +271,8 @@ mod glue {
         /// Whether the open request's Code snippet dialog shows, and in what language.
         coding: bool,
         code_lang: String,
+        /// The same for a gRPC call, which has languages of its own.
+        grpc_lang: String,
         /// The request asked about before it is deleted.
         dropping_request: Option<(usize, usize)>,
         /// The tree item (request or collection) whose name is being edited in its line, picked from its menu; it is not opened for that.
@@ -866,6 +869,7 @@ mod glue {
             share_format: "Postman",
             coding: false,
             code_lang: String::new(),
+            grpc_lang: String::new(),
             dropping_request: None,
             renaming: None,
             adding: false,
@@ -1546,7 +1550,8 @@ mod glue {
             self.below = storage::get(PLACE).as_deref() == Some("below");
             self.hide_side = storage::get(SIDEBAR).as_deref() == Some("hidden");
             self.shut = serde_json::from_str(&storage::get(FOLDS).unwrap_or_default()).unwrap_or_default();
-            self.code_lang = storage::get(LANG).filter(|l| snippet::LANGS.contains(&l.as_str())).unwrap_or_else(|| snippet::LANGS[0].into());
+            self.code_lang = storage::get(LANG).filter(|l| snippet::LANGS.contains(&l.as_str())).unwrap_or_else(|| snippet::DEFAULT.into());
+            self.grpc_lang = storage::get(GRPC_LANG).filter(|l| snippet::GRPC_LANGS.contains(&l.as_str())).unwrap_or_else(|| snippet::GRPC_LANGS[0].into());
             self.environments = files::read(ENVS).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
             self.environment = storage::get(ENV).unwrap_or_default();
             self.trusted = serde_json::from_str(&storage::get(TRUSTED).unwrap_or_default()).unwrap_or_default();
@@ -3316,7 +3321,7 @@ mod glue {
                 main.push(Node::Steps { steps: Vec::new(), next: Some("stream-poll".into()) });
             }
             // The code snippet in a dialog, as Bruno's Generate code.
-            if let Some((c, r)) = coded.filter(|(_, r)| self.coding && !matches!(r.kind, Kind::Grpc | Kind::SocketIo | Kind::Mqtt | Kind::Amqp | Kind::Kafka)) {
+            if let Some((c, r)) = coded.filter(|(_, r)| self.coding && !matches!(r.kind, Kind::SocketIo | Kind::Mqtt | Kind::Amqp | Kind::Kafka)) {
                 main.push(Node::Dialog { id: "code-dialog".into(), title: "Generate code".into(), children: self.code_dialog(c, r), width: Some(880.) });
             }
             if let Some(ci) = self.dropping {
@@ -3551,7 +3556,7 @@ mod glue {
             // As Postman's; the tab's dot says when there is something to save.
             .chain(std::iter::once(framed("save", "save-ask", "Save", false)))
             // ponytail: no snippet for gRPC; a grpcurl line would be the one to add.
-            .chain((!matches!(r.kind, Kind::Grpc | Kind::SocketIo | Kind::Mqtt | Kind::Amqp | Kind::Kafka)).then(|| framed("code", "code-open", "Generate code", self.coding)))
+            .chain((!matches!(r.kind, Kind::SocketIo | Kind::Mqtt | Kind::Amqp | Kind::Kafka)).then(|| framed("code", "code-open", "Generate code", self.coding)))
             .collect()));
             if let Some(Err(e)) = pool {
                 main.push(Node::text(e.clone(), TextStyle::Error));
@@ -3741,12 +3746,39 @@ mod glue {
 
         /// Code snippet: the request as it would go out, variables filled in, as code in a language to copy.
         fn code_dialog(&self, c: &Collection, r: &Request) -> Vec<Node> {
+            let grpc = r.kind == Kind::Grpc;
             let method = if r.kind == Kind::Graphql { "POST".to_owned() } else { r.method.clone() };
             let c = c.resolved(self.env());
+            let (langs, lang) = if grpc { (&snippet::GRPC_LANGS[..], self.grpc_lang.as_str()) } else { (&snippet::LANGS[..], self.code_lang.as_str()) };
             let code = match r.wire(&c) {
+                Ok(w) if grpc => {
+                    // As grpc_call sends it: its content type is gRPC's own, not metadata.
+                    let metadata: Vec<(String, String)> = w.headers.into_iter().filter(|(n, _)| !n.eq_ignore_ascii_case("content-type")).collect();
+                    let address = grpc::address(&w.url);
+                    let m = self.pools.get(&pool_key(r)).and_then(|p| p.as_ref().ok()).and_then(|p| grpc::method(p, &r.rpc).ok());
+                    let input = m.as_ref().map(|m| {
+                        let i = m.input();
+                        let package = i.package_name();
+                        i.full_name().strip_prefix(package).map_or(i.name(), |n| n.trim_start_matches('.')).to_owned()
+                    });
+                    let file = r.proto.as_ref().map(|_| m.as_ref().map_or_else(|| "request.proto".to_owned(), |m| m.parent_file().name().to_owned()));
+                    let call = snippet::Call {
+                        target: address.split_once("://").map_or(address.as_str(), |(_, t)| t),
+                        tls: address.starts_with("https://"),
+                        verify: r.settings.verify_tls,
+                        rpc: &r.rpc,
+                        metadata: &metadata,
+                        body: &w.body,
+                        proto: file.as_deref(),
+                        input,
+                        client_streams: m.as_ref().is_some_and(|m| m.is_client_streaming()),
+                        server_streams: m.as_ref().is_some_and(|m| m.is_server_streaming()),
+                    };
+                    snippet::grpc(lang, &call)
+                }
                 Ok(mut w) => {
                     aws(&r.auth_in(&c), &method, &w.url, &mut w.headers, w.payload.is_none().then_some(w.body.as_str()));
-                    snippet::code(&self.code_lang, &method, &w.url, &w.headers, &w.body, w.payload.as_ref())
+                    snippet::code(lang, &method, &w.url, &w.headers, &w.body, w.payload.as_ref())
                 }
                 Err(e) => e,
             };
@@ -3762,38 +3794,60 @@ mod glue {
                 keys: vec![],
                 pick: None,
             };
-            // The languages down the left, as in Bruno; the one picked is lit.
-            let langs = snippet::LANGS
+            // Each language once down the left, as in Bruno; its libraries are chips over the code.
+            let picked = snippet::group(lang);
+            let mut groups: Vec<&str> = langs.iter().map(|l| snippet::group(l)).collect();
+            groups.dedup();
+            let rows = groups
                 .iter()
-                .map(|l| {
-                    let on = *l == self.code_lang;
+                .map(|g| {
+                    let on = *g == picked;
+                    // A click picks the language's first library.
+                    let first = langs.iter().find(|l| snippet::group(l) == *g).copied().unwrap_or(g);
                     let style = Style { full_width: true, padding_x: 10., padding_y: 6., radius: 4., text_size: Some(TextSize::Sm), background: on.then_some(Token::Selected), text_color: Some(if on { Token::Text } else { Token::Muted }), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() };
                     // The language's logo, as the Files view shows its files.
-                    let logo = match *l {
-                        "cURL" => "console",
+                    let logo = match *g {
+                        "cURL" | "Shell" | "grpcurl" => "console",
                         "HTTP" => "http",
-                        "JavaScript - Fetch" => "javascript",
-                        "Node.js - Axios" => "nodejs",
-                        "Python - Requests" => "python",
-                        "Go - Native" => "go",
-                        "Java - OkHttp" => "java",
-                        "C# - HttpClient" => "csharp",
-                        "PHP - cURL" => "php",
-                        "Ruby - Net::HTTP" => "ruby",
-                        "Swift - URLSession" => "swift",
+                        "C" => "c",
+                        "C#" => "csharp",
+                        "Dart" => "dart",
+                        "Go" => "go",
+                        "Java" => "java",
+                        "JavaScript" => "javascript",
+                        "Kotlin" => "kotlin",
+                        "Node.js" => "nodejs",
+                        "Objective-C" => "objective-c",
+                        "OCaml" => "ocaml",
+                        "PHP" => "php",
+                        "PowerShell" => "powershell",
+                        "Python" => "python",
+                        "R" => "r",
+                        "Ruby" => "ruby",
+                        "Swift" => "swift",
                         _ => "rust",
                     };
                     let mark = Node::Icon { name: format!("file:{logo}"), color: None, size: Some(16.) };
-                    bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., ..style }, vec![mark, label_node(l)], Some("code-lang"), l)
+                    bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., ..style }, vec![mark, label_node(g)], Some("code-lang"), first)
                 })
                 .collect();
-            let list = bx(Style { width: Some(190.), gap: 2., ..Style::default() }, langs, None, "");
+            let list = Node::Scroll { id: "code-langs".into(), style: Style { width: Some(190.), max_height: Some(480.), gap: 2., ..Style::default() }, children: rows, lazy: false };
+            let variants: Vec<Node> = langs
+                .iter()
+                .filter(|l| snippet::group(l) == picked && l.contains(" - "))
+                .map(|l| {
+                    let on = *l == lang;
+                    let style = Style { padding_x: 10., padding_y: 3., radius: 12., text_size: Some(TextSize::Xs), border: Some(if on { Token::Accent } else { Token::Border }), background: on.then_some(Token::Selected), text_color: Some(if on { Token::Text } else { Token::Muted }), hover: Some(Hover { background: Some(Token::Selected), text_color: Some(Token::Text) }), ..Style::default() };
+                    bx(style, vec![label_node(snippet::variant(l))], Some("code-lang"), l)
+                })
+                .collect();
             // In the code box the scripts use, line numbers and all; with no event, nothing typed is kept.
-            let shown = Node::Form { id: "code-view".into(), fields: vec![Field { multiline: true, wrap: true, code: true, rows: 22, ..field("code", &self.code_lang, &code) }], submit: String::new(), inline: false, change: None };
+            let shown = Node::Form { id: "code-view".into(), fields: vec![Field { multiline: true, wrap: true, code: true, rows: 22, ..field("code", "", &code) }], submit: String::new(), inline: false, change: None };
             let said = if done { "Copied to the clipboard." } else { "Variables are filled in from the collection and the environment in use, tokens included." };
             let note = Node::Label { text: said.into(), style: Style { grow: true, text_size: Some(TextSize::Xs), text_color: Some(if done { Token::Accent } else { Token::Muted }), ..Style::default() }, marks: vec![] };
             let head = bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., full_width: true, ..Style::default() }, vec![note, copy], None, "");
-            let code = bx(Style { grow: true, gap: 8., min_width: Some(0.), ..Style::default() }, vec![head, shown], None, "");
+            let chips = (variants.len() > 1).then(|| bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 6., wrap: true, full_width: true, ..Style::default() }, variants, None, ""));
+            let code = bx(Style { grow: true, gap: 8., min_width: Some(0.), ..Style::default() }, std::iter::once(head).chain(chips).chain(std::iter::once(shown)).collect(), None, "");
             vec![bx(Style { direction: Direction::Row, gap: 16., full_width: true, ..Style::default() }, vec![list, code], None, "")]
         }
 
@@ -4659,11 +4713,21 @@ mod glue {
                     self.notice = Some((format!("Exported to {value}."), false));
                 }
                 "share-cancel" => self.sharing = None,
-                "code-open" => self.coding = true,
+                "code-open" => {
+                    self.coding = true;
+                    // A pasted .proto compiles here, so the snippet knows the file and the streaming.
+                    if let Some(open) = self.current().filter(|&o| self.request(o).is_some_and(|(_, r)| r.kind == Kind::Grpc && r.proto.is_some())) {
+                        let _ = self.pool(open, false);
+                    }
+                }
                 "code-dialog" => self.coding = false,
                 "code-lang" if snippet::LANGS.contains(&value) => {
                     self.code_lang = value.into();
                     let _ = storage::set(LANG, value);
+                }
+                "code-lang" if snippet::GRPC_LANGS.contains(&value) => {
+                    self.grpc_lang = value.into();
+                    let _ = storage::set(GRPC_LANG, value);
                 }
                 "share-format" => self.share_format = export::FORMATS.iter().find(|f| f.0 == value).map_or("Postman", |f| f.0),
                 "drop-ask" => self.dropping = self.collection_index(),

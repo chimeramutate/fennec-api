@@ -888,7 +888,10 @@ fn markup(body: &str) -> String {
         rest = &rest[end..];
     }
     let name = |tag: &str| tag.trim_start_matches(['<', '/']).split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or("").to_ascii_lowercase();
-    let opens = |tag: &str| tag.starts_with('<') && !tag.starts_with("</") && !tag.starts_with("<!") && !tag.starts_with("<?") && !tag.ends_with("/>") && !(html && VOID.contains(&name(tag).as_str()));
+    let opens = |tag: &str| {
+        let closed = ["</", "<!", "<?"].iter().any(|p| tag.starts_with(p)) || tag.ends_with("/>") || (html && VOID.contains(&name(tag).as_str()));
+        tag.starts_with('<') && !closed
+    };
     let (mut out, mut depth, mut i) = (String::new(), 0usize, 0);
     let line = |out: &mut String, depth: usize, text: &str| {
         out.push_str(&"  ".repeat(depth));
