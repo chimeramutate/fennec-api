@@ -89,6 +89,8 @@ mod glue {
         tests: Vec<script::Test>,
         /// gRPC's grpc-status, shown in place of the HTTP status.
         grpc: Option<u32>,
+        /// The HTTP version it came over, as HTTP/2; empty where not known.
+        version: String,
     }
 
     impl Answer {
@@ -1035,11 +1037,12 @@ mod glue {
             item("Follow redirects", "Off shows a 3xx answer as it is, with its Location and cookies.", on_off("follow-redirects", s.follow_redirects)),
             item("Verify SSL certificates", "Off accepts any certificate, for a server with its own.", on_off("verify-tls", s.verify_tls)),
             item("Proxy", "An http:// or https:// proxy for this request, as http://proxy.example.com:8080. Empty sends direct.", input("proxy", s.proxy.clone())),
+            item("HTTP version", "Auto takes HTTP/2 where the server agrees to it, else HTTP/1.1. HTTP/3 falls back to Auto when the server has none; HTTP/3 only does not, and needs https://. HTTP/2 and HTTP/3 go direct, never through the proxy.", Node::Select { id: "http-version".into(), label: String::new(), options: model::HTTP_VERSIONS.iter().map(|v| (*v).into()).collect(), selected: Some(s.version().into()), colors: vec![], search: false, note: String::new(), actions: vec![] }),
         ];
         if grpc {
             // A gRPC call has no redirects, and Portix dials it direct.
             out.drain(1..2);
-            out.pop();
+            out.truncate(out.len() - 2);
         }
         if !s.verify_tls {
             out.push(Node::text("Certificates are not checked: anyone between you and the server can read and change this request and its answer.", TextStyle::Error));
@@ -1266,6 +1269,7 @@ mod glue {
         sent: String,
         wire: http::Request,
         settings: http::Settings,
+        version: http::Version,
         payload: Option<http::Payload>,
         auth: Auth,
     }
@@ -1275,7 +1279,7 @@ mod glue {
     /// what came back, red when it failed or the status is 400 or more.
     fn fetch(c: &Collection, r: &Request, jar: &[cookies::Cookie]) -> Result<Answer, String> {
         let p = prepare(c, r, jar)?;
-        let got = http::send_bytes(&p.wire, &p.settings, p.payload.as_ref());
+        let got = http::send_over(&p.wire, &p.settings, p.payload.as_ref(), p.version);
         finish(&p, got)
     }
 
@@ -1302,16 +1306,23 @@ mod glue {
         aws(&auth, &method, &url, &mut headers, payload.is_none().then_some(body.as_str()));
         let wire = http::Request { method, url: url.clone(), headers: headers.into_iter().map(|(name, value)| http::Header { name, value }).collect(), body };
         let settings = settings_of(&r.settings);
+        let version = match r.settings.version() {
+            "Auto" => http::Version::Auto,
+            "HTTP/2" => http::Version::Http2,
+            "HTTP/3" => http::Version::Http3Fallback,
+            "HTTP/3 only" => http::Version::Http3,
+            _ => http::Version::Http1,
+        };
         let payload = payload.map(|p| match p {
             model::Payload::Parts(parts) => http::Payload::Parts(parts.into_iter().map(|(name, value, file)| http::Part { name, value, file }).collect()),
             model::Payload::File(path) => http::Payload::File(path),
         });
-        Ok(Prepared { url, line, sent, wire, settings, payload, auth })
+        Ok(Prepared { url, line, sent, wire, settings, version, payload, auth })
     }
 
     /// The answer `got` read for the request `p`, and logged.
     fn finish(p: &Prepared, mut got: Result<http::ResponseBytes, String>) -> Result<Answer, String> {
-        let Prepared { url, line, sent, settings, payload, auth, .. } = p;
+        let Prepared { url, line, sent, settings, version, payload, auth, .. } = p;
         let shown = |hs: &[(String, String)]| hs.iter().map(|(n, v)| format!("\n  {n}: {v}")).collect::<String>();
         let mut wire = p.wire.clone();
         // Digest answers the server's challenge, so it takes a 401 first.
@@ -1322,18 +1333,23 @@ mod glue {
             let _ = getrandom::getrandom(&mut nonce);
             if let Some(header) = challenge.and_then(|ch| auth::digest(&ch, &wire.method, path, username, password, &auth::hex(&nonce))) {
                 wire.headers.push(http::Header { name: "Authorization".into(), value: header });
-                got = http::send_bytes(&wire, settings, payload.as_ref());
+                got = http::send_over(&wire, settings, payload.as_ref(), *version);
             }
         }
         // The answer just given: its time to the nanosecond.
         let nanos = http::took_nanos();
+        let came = match http::answer_version() {
+            http::Version::Http2 => "HTTP/2",
+            http::Version::Http3 => "HTTP/3",
+            _ => "HTTP/1.1",
+        };
         let answer = got.map(|a| {
             // Text as text; other bytes kept as they are, with a readable stand-in for scripts.
             let (body, raw) = match String::from_utf8(a.body) {
                 Ok(text) => (text, Vec::new()),
                 Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), e.into_bytes()),
             };
-            Answer { url: url.clone(), status: a.status, millis: a.millis, nanos, headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(), body, raw, ..Answer::default() }
+            Answer { url: url.clone(), status: a.status, millis: a.millis, nanos, headers: a.headers.into_iter().map(|h| (h.name, h.value)).collect(), body, raw, version: came.into(), ..Answer::default() }
         });
         match &answer {
             Ok(a) => {
@@ -1585,14 +1601,9 @@ mod glue {
             for e in &mut self.environments {
                 fill_secrets(&format!("e/{}", e.name), &mut e.variables);
             }
-            // Changes not saved last time, onto the request they were made to if it is still there.
-            let kept: Vec<(String, usize, String, Request)> = serde_json::from_str(&json(UNSAVED)).unwrap_or_default();
-            for (dir, ri, name, w) in kept {
-                let ci = self.collections.iter().position(|(d, c)| *d == dir && c.requests.get(ri).is_some_and(|r| r.name == name));
-                if let Some(ci) = ci {
-                    self.work.push((Open::Request(ci, ri), w));
-                }
-            }
+            // Changes not saved are dropped with the session: a request opens as it was saved.
+            // Earlier versions kept them in a file; it goes.
+            let _ = files::remove(UNSAVED);
             self.kept = self.secret_vars();
             if moved {
                 // Their secrets move to the folder's keys, and the list names the folders.
@@ -1823,7 +1834,6 @@ mod glue {
             }
             if self.work.iter().any(|(o, _)| *o == gone) {
                 self.work.retain(|(o, _)| *o != gone);
-                self.keep_work();
             }
             self.closed.retain(|(o, _)| *o != gone);
             if !blank {
@@ -1922,7 +1932,6 @@ mod glue {
                 None if !same => self.work.push((open, r)),
                 None => {}
             }
-            self.keep_work();
         }
 
         /// Writes the changes of saved request `open` to its collection.
@@ -1934,22 +1943,6 @@ mod glue {
                 // Its name, folder and examples are the tree's: kept as they are now.
                 *r = Request { name: std::mem::take(&mut r.name), folder: std::mem::take(&mut r.folder), examples: std::mem::take(&mut r.examples), ..w };
                 self.save(ci);
-            }
-            self.keep_work();
-        }
-
-        /// Writes the changes not saved yet, each with where its request is, for the next start.
-        fn keep_work(&mut self) {
-            let kept: Vec<(&str, usize, &str, &Request)> = self
-                .work
-                .iter()
-                .filter_map(|(o, w)| match *o {
-                    Open::Request(ci, ri) => self.collections.get(ci).and_then(|(dir, c)| c.requests.get(ri).map(|r| (dir.as_str(), ri, r.name.as_str(), w))),
-                    _ => None,
-                })
-                .collect();
-            if let Err(e) = files::write(UNSAVED, &serde_json::to_string(&kept).unwrap_or_default()) {
-                self.notice = Some((format!("Could not keep the changes not saved: {e}"), true));
             }
         }
 
@@ -2029,7 +2022,6 @@ mod glue {
                     if let Some(mut w) = edits {
                         w.folder = at;
                         self.work.push((Open::Request(tci, self.collections[tci].1.requests.len() - 1), w));
-                        self.keep_work();
                     }
                     self.save(tci);
                 }
@@ -2750,7 +2742,7 @@ mod glue {
             } else {
                 Ok((resolved, r.clone(), None))
             };
-            let started = ready.and_then(|(c2, r2, post)| prepare(&c2, &r2, &self.jar).and_then(|p| http::start(&p.wire, &p.settings, p.payload.as_ref()).map(|id| (id, p, post))));
+            let started = ready.and_then(|(c2, r2, post)| prepare(&c2, &r2, &self.jar).and_then(|p| http::start_over(&p.wire, &p.settings, p.payload.as_ref(), p.version).map(|id| (id, p, post))));
             Some(started.map(|(id, p, post)| self.sending.push((open, id, p, kept, std::time::Instant::now(), post))))
         }
 
@@ -3570,13 +3562,8 @@ mod glue {
                         "definition" => "Definition".into(),
                         "headers" => count("Headers", r.headers.iter().filter(|h| h.on).count()),
                         "auth" => "Auth".into(),
-                        "will" if !r.mqtt.will_topic.trim().is_empty() => "Last Will \u{2022}".into(),
                         "will" => "Last Will".into(),
-                        "settings" if r.kind == Kind::Mqtt && (!r.mqtt.client_id.is_empty() || r.mqtt.keep_alive.is_some() || r.mqtt.keep_session) => "Settings \u{2022}".into(),
-                        "settings" if r.kind == Kind::Mqtt => "Settings".into(),
-                        "settings" if !r.settings.plain() => "Settings \u{2022}".into(),
                         "settings" => "Settings".into(),
-                        "scripts" if !r.pre_script.trim().is_empty() || !r.post_script.trim().is_empty() => "Scripts \u{2022}".into(),
                         "scripts" => "Scripts".into(),
                         "query" => "Query".into(),
                         "schema" => "Schema".into(),
@@ -3856,7 +3843,7 @@ mod glue {
                     vec![
                         bx(badge(tone), vec![label_node(&said)], None, ""),
                         // A saved example keeps no time.
-                        Node::Label { text: if timed { format!("{} \u{b7} {}", a.took(), model::size(a.raw.len().max(a.body.len() * usize::from(a.raw.is_empty())))) } else { model::size(a.body.len()) }, style: quiet, marks: vec![] },
+                        Node::Label { text: if timed { format!("{}{} \u{b7} {}", if a.version.is_empty() { String::new() } else { format!("{} \u{b7} ", a.version) }, a.took(), model::size(a.raw.len().max(a.body.len() * usize::from(a.raw.is_empty())))) } else { model::size(a.body.len()) }, style: quiet, marks: vec![] },
                     ]
                 }
                 // A message on its own line, where it can wrap.
@@ -4018,7 +4005,7 @@ mod glue {
             let tabs = vec![
                 Tab { id: "params".into(), label: count("Params", on(&params)), ..Tab::default() },
                 Tab { id: "headers".into(), label: count("Headers", on(&x.headers)), ..Tab::default() },
-                Tab { id: "body".into(), label: if x.body.is_empty() { "Body".into() } else { "Body \u{2022}".into() }, ..Tab::default() },
+                Tab { id: "body".into(), label: "Body".into(), ..Tab::default() },
             ];
             let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] }];
             left.push(match tab {
@@ -4554,6 +4541,7 @@ mod glue {
                 "timeout" => self.edit(|r| r.settings.timeout_ms = text("timeout").trim().parse::<u32>().map_or(0, |ms| ms.min(600_000))),
                 "proxy" => self.edit(|r| r.settings.proxy = text("proxy").trim().to_owned()),
                 "follow-redirects" => self.edit(|r| r.settings.follow_redirects = value == "On"),
+                "http-version" if model::HTTP_VERSIONS.contains(&value) => self.edit(|r| r.settings.http_version = if value == model::HTTP_VERSIONS[0] { String::new() } else { value.into() }),
                 "verify-tls" => self.edit(|r| r.settings.verify_tls = value == "On"),
                 "query" => self.edit(|r| r.query = text("query")),
                 "variables" => self.edit(|r| r.variables = text("variables")),
