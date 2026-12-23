@@ -858,9 +858,88 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// A body as people read it: JSON indented, anything else as it came.
+/// A body as people read it: JSON and HTML or XML indented, anything else as it came.
 pub fn pretty(body: &str) -> String {
+    if body.trim_start().starts_with('<') {
+        return markup(body);
+    }
     serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| serde_json::to_string_pretty(&v).ok()).unwrap_or_else(|| body.to_owned())
+}
+
+/// HTML or XML with each tag on its own line, indented by depth. An element holding
+/// only text stays on one line; script, style, pre and textarea keep their text as it is.
+fn markup(body: &str) -> String {
+    const VOID: [&str; 14] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
+    const RAW: [&str; 4] = ["script", "style", "pre", "textarea"];
+    let low = body.to_ascii_lowercase();
+    let html = low.contains("<html") || low.contains("<!doctype html");
+    // Tags and the text between them.
+    let mut parts: Vec<&str> = vec![];
+    let mut rest = body;
+    while !rest.is_empty() {
+        let end = if rest.starts_with("<!--") {
+            rest.find("-->").map_or(rest.len(), |i| i + 3)
+        } else if rest.starts_with('<') {
+            rest.find('>').map_or(rest.len(), |i| i + 1)
+        } else {
+            rest.find('<').unwrap_or(rest.len())
+        };
+        parts.push(&rest[..end]);
+        rest = &rest[end..];
+    }
+    let name = |tag: &str| tag.trim_start_matches(['<', '/']).split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or("").to_ascii_lowercase();
+    let opens = |tag: &str| tag.starts_with('<') && !tag.starts_with("</") && !tag.starts_with("<!") && !tag.starts_with("<?") && !tag.ends_with("/>") && !(html && VOID.contains(&name(tag).as_str()));
+    let (mut out, mut depth, mut i) = (String::new(), 0usize, 0);
+    let line = |out: &mut String, depth: usize, text: &str| {
+        out.push_str(&"  ".repeat(depth));
+        out.push_str(text);
+        out.push('\n');
+    };
+    while i < parts.len() {
+        let part = parts[i];
+        if !part.starts_with('<') {
+            if !part.trim().is_empty() {
+                line(&mut out, depth, part.trim());
+            }
+            i += 1;
+        } else if part.starts_with("</") {
+            depth = depth.saturating_sub(1);
+            line(&mut out, depth, part);
+            i += 1;
+        } else if opens(part) {
+            let tag = name(part);
+            // Find this element's closing tag right after its text, if that is all it holds.
+            let text = parts.get(i + 1).filter(|t| !t.starts_with('<'));
+            let after = if text.is_some() { i + 2 } else { i + 1 };
+            let closes = parts.get(after).is_some_and(|t| t.starts_with("</") && name(t) == tag);
+            if matches!(tag.as_str(), "script" | "style") || (RAW.contains(&tag.as_str()) && !closes) {
+                // Code, or raw text holding a "<": on its own lines, as it came up to the closing tag.
+                let end = (i + 1..parts.len()).find(|&j| parts[j].starts_with("</") && name(parts[j]) == tag).unwrap_or(parts.len());
+                line(&mut out, depth, part);
+                let inner: String = parts[i + 1..end].concat();
+                if !inner.trim().is_empty() {
+                    line(&mut out, depth + 1, inner.trim());
+                }
+                if let Some(close) = parts.get(end) {
+                    line(&mut out, depth, close);
+                }
+                i = end + 1;
+            } else if closes {
+                let inner = text.map_or("", |t| if RAW.contains(&tag.as_str()) { t } else { t.trim() });
+                line(&mut out, depth, &format!("{part}{inner}{}", parts[after]));
+                i = after + 1;
+            } else {
+                line(&mut out, depth, part);
+                depth += 1;
+                i += 1;
+            }
+        } else {
+            line(&mut out, depth, part);
+            i += 1;
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
 }
 
 /// A size as people read it.
@@ -1178,6 +1257,15 @@ mod tests {
     fn json_is_laid_out_in_its_order() {
         assert_eq!(beautify(r#"{"b":1,"a":[2]}"#).unwrap(), "{\n  \"b\": 1,\n  \"a\": [\n    2\n  ]\n}");
         assert_eq!(beautify("{name}"), None);
+    }
+
+    #[test]
+    fn html_reads_indented() {
+        let page = r#"<!doctype html><html lang="en"><head><title>Example Domain</title><meta name="viewport" content="x"><style>body{margin:0}a>b{}</style></head><body><div><h1>Hi</h1><p>Some text<br>more</p><p><a href="/x">Go</a></p></div></body></html>"#;
+        let want = "<!doctype html>\n<html lang=\"en\">\n  <head>\n    <title>Example Domain</title>\n    <meta name=\"viewport\" content=\"x\">\n    <style>\n      body{margin:0}a>b{}\n    </style>\n  </head>\n  <body>\n    <div>\n      <h1>Hi</h1>\n      <p>\n        Some text\n        <br>\n        more\n      </p>\n      <p>\n        <a href=\"/x\">Go</a>\n      </p>\n    </div>\n  </body>\n</html>";
+        assert_eq!(pretty(page), want);
+        assert_eq!(pretty("<a><b/><c>1</c></a>"), "<a>\n  <b/>\n  <c>1</c>\n</a>");
+        assert_eq!(pretty("plain"), "plain");
     }
 
     #[test]
