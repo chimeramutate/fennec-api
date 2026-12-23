@@ -228,17 +228,30 @@ pub struct Settings {
     /// http://host:port; empty sends direct.
     #[serde(default)]
     pub proxy: String,
+    /// One of `HTTP_VERSIONS`; empty is HTTP/1.1.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub http_version: String,
 }
+
+/// The HTTP versions a request goes over, the first the default. Auto takes HTTP/2
+/// where the server agrees to it, else HTTP/1.1; HTTP/3 falls back to Auto when QUIC
+/// does not connect; HTTP/3 only does not.
+pub const HTTP_VERSIONS: [&str; 5] = ["HTTP/1.1", "Auto", "HTTP/2", "HTTP/3", "HTTP/3 only"];
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { timeout_ms: 0, follow_redirects: true, verify_tls: true, proxy: String::new() }
+        Settings { timeout_ms: 0, follow_redirects: true, verify_tls: true, proxy: String::new(), http_version: String::new() }
     }
 }
 
 impl Settings {
     pub fn plain(&self) -> bool {
         *self == Settings::default()
+    }
+
+    /// The HTTP version it goes over, as `HTTP_VERSIONS` names it.
+    pub fn version(&self) -> &str {
+        HTTP_VERSIONS.iter().copied().find(|v| *v == self.http_version).unwrap_or(HTTP_VERSIONS[0])
     }
 }
 
