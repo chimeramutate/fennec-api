@@ -52,7 +52,6 @@ mod glue {
     const SIDEBAR: &str = "sidebar";
     /// The language Code snippet shows, kept between runs.
     const LANG: &str = "snippet-lang";
-    const GRPC_LANG: &str = "snippet-grpc-lang";
     /// The tree's collections, folders and requests closed, by where they are rather than their place in the list.
     const FOLDS: &str = "closed";
     /// The requests sent, newest first, and how many are kept.
@@ -272,7 +271,6 @@ mod glue {
         coding: bool,
         code_lang: String,
         /// The same for a gRPC call, which has languages of its own.
-        grpc_lang: String,
         /// The request asked about before it is deleted.
         dropping_request: Option<(usize, usize)>,
         /// The tree item (request or collection) whose name is being edited in its line, picked from its menu; it is not opened for that.
@@ -869,7 +867,6 @@ mod glue {
             share_format: "Postman",
             coding: false,
             code_lang: String::new(),
-            grpc_lang: String::new(),
             dropping_request: None,
             renaming: None,
             adding: false,
@@ -1551,7 +1548,6 @@ mod glue {
             self.hide_side = storage::get(SIDEBAR).as_deref() == Some("hidden");
             self.shut = serde_json::from_str(&storage::get(FOLDS).unwrap_or_default()).unwrap_or_default();
             self.code_lang = storage::get(LANG).filter(|l| snippet::LANGS.contains(&l.as_str())).unwrap_or_else(|| snippet::DEFAULT.into());
-            self.grpc_lang = storage::get(GRPC_LANG).filter(|l| snippet::GRPC_LANGS.contains(&l.as_str())).unwrap_or_else(|| snippet::GRPC_LANGS[0].into());
             self.environments = files::read(ENVS).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
             self.environment = storage::get(ENV).unwrap_or_default();
             self.trusted = serde_json::from_str(&storage::get(TRUSTED).unwrap_or_default()).unwrap_or_default();
@@ -3321,7 +3317,7 @@ mod glue {
                 main.push(Node::Steps { steps: Vec::new(), next: Some("stream-poll".into()) });
             }
             // The code snippet in a dialog, as Bruno's Generate code.
-            if let Some((c, r)) = coded.filter(|(_, r)| self.coding && !matches!(r.kind, Kind::SocketIo | Kind::Mqtt | Kind::Amqp | Kind::Kafka)) {
+            if let Some((c, r)) = coded.filter(|(_, r)| self.coding && matches!(r.kind, Kind::Http | Kind::Grpc)) {
                 main.push(Node::Dialog { id: "code-dialog".into(), title: "Generate code".into(), children: self.code_dialog(c, r), width: Some(880.) });
             }
             if let Some(ci) = self.dropping {
@@ -3555,8 +3551,7 @@ mod glue {
             ])
             // As Postman's; the tab's dot says when there is something to save.
             .chain(std::iter::once(framed("save", "save-ask", "Save", false)))
-            // ponytail: no snippet for gRPC; a grpcurl line would be the one to add.
-            .chain((!matches!(r.kind, Kind::SocketIo | Kind::Mqtt | Kind::Amqp | Kind::Kafka)).then(|| framed("code", "code-open", "Generate code", self.coding)))
+            .chain(matches!(r.kind, Kind::Http | Kind::Grpc).then(|| framed("code", "code-open", "Generate code", self.coding)))
             .collect()));
             if let Some(Err(e)) = pool {
                 main.push(Node::text(e.clone(), TextStyle::Error));
@@ -3747,20 +3742,15 @@ mod glue {
         /// Code snippet: the request as it would go out, variables filled in, as code in a language to copy.
         fn code_dialog(&self, c: &Collection, r: &Request) -> Vec<Node> {
             let grpc = r.kind == Kind::Grpc;
-            let method = if r.kind == Kind::Graphql { "POST".to_owned() } else { r.method.clone() };
+            let method = r.method.clone();
             let c = c.resolved(self.env());
-            let (langs, lang) = if grpc { (&snippet::GRPC_LANGS[..], self.grpc_lang.as_str()) } else { (&snippet::LANGS[..], self.code_lang.as_str()) };
+            let (langs, lang) = if grpc { (&snippet::GRPC_LANGS[..], snippet::GRPC_LANGS[0]) } else { (&snippet::LANGS[..], self.code_lang.as_str()) };
             let code = match r.wire(&c) {
                 Ok(w) if grpc => {
                     // As grpc_call sends it: its content type is gRPC's own, not metadata.
                     let metadata: Vec<(String, String)> = w.headers.into_iter().filter(|(n, _)| !n.eq_ignore_ascii_case("content-type")).collect();
                     let address = grpc::address(&w.url);
                     let m = self.pools.get(&pool_key(r)).and_then(|p| p.as_ref().ok()).and_then(|p| grpc::method(p, &r.rpc).ok());
-                    let input = m.as_ref().map(|m| {
-                        let i = m.input();
-                        let package = i.package_name();
-                        i.full_name().strip_prefix(package).map_or(i.name(), |n| n.trim_start_matches('.')).to_owned()
-                    });
                     let file = r.proto.as_ref().map(|_| m.as_ref().map_or_else(|| "request.proto".to_owned(), |m| m.parent_file().name().to_owned()));
                     let call = snippet::Call {
                         target: address.split_once("://").map_or(address.as_str(), |(_, t)| t),
@@ -3770,11 +3760,8 @@ mod glue {
                         metadata: &metadata,
                         body: &w.body,
                         proto: file.as_deref(),
-                        input,
-                        client_streams: m.as_ref().is_some_and(|m| m.is_client_streaming()),
-                        server_streams: m.as_ref().is_some_and(|m| m.is_server_streaming()),
                     };
-                    snippet::grpc(lang, &call)
+                    snippet::grpc(&call)
                 }
                 Ok(mut w) => {
                     aws(&r.auth_in(&c), &method, &w.url, &mut w.headers, w.payload.is_none().then_some(w.body.as_str()));
@@ -4715,7 +4702,7 @@ mod glue {
                 "share-cancel" => self.sharing = None,
                 "code-open" => {
                     self.coding = true;
-                    // A pasted .proto compiles here, so the snippet knows the file and the streaming.
+                    // A pasted .proto compiles here, so the snippet knows the file.
                     if let Some(open) = self.current().filter(|&o| self.request(o).is_some_and(|(_, r)| r.kind == Kind::Grpc && r.proto.is_some())) {
                         let _ = self.pool(open, false);
                     }
@@ -4724,10 +4711,6 @@ mod glue {
                 "code-lang" if snippet::LANGS.contains(&value) => {
                     self.code_lang = value.into();
                     let _ = storage::set(LANG, value);
-                }
-                "code-lang" if snippet::GRPC_LANGS.contains(&value) => {
-                    self.grpc_lang = value.into();
-                    let _ = storage::set(GRPC_LANG, value);
                 }
                 "share-format" => self.share_format = export::FORMATS.iter().find(|f| f.0 == value).map_or("Postman", |f| f.0),
                 "drop-ask" => self.dropping = self.collection_index(),
