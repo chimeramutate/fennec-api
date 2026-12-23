@@ -49,6 +49,55 @@ fn php(text: &str) -> String {
     format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
+/// How a language writes JSON data as its own literal.
+struct Lit {
+    null: &'static str,
+    yes: &'static str,
+    no: &'static str,
+    /// Between a key and its value.
+    sep: &'static str,
+    step: usize,
+    quote: fn(&str) -> String,
+}
+
+const JS: Lit = Lit { null: "null", yes: "true", no: "false", sep: ": ", step: 2, quote: q };
+const PY: Lit = Lit { null: "None", yes: "True", no: "False", sep: ": ", step: 4, quote: q };
+const RB: Lit = Lit { null: "nil", yes: "true", no: "false", sep: " => ", step: 2, quote: rb };
+
+/// Ruby's double quotes run `#{…}`: a `#` is escaped.
+fn rb(text: &str) -> String {
+    q(text).replace('#', "\\#")
+}
+
+/// `v` as `l` writes it, nested by `depth` steps, one key or item a line.
+fn lit(v: &serde_json::Value, l: &Lit, depth: usize) -> String {
+    use serde_json::Value;
+    let pad = |d: usize| " ".repeat(d * l.step);
+    let block = |open: &str, close: &str, items: Vec<String>| match items.is_empty() {
+        true => format!("{open}{close}"),
+        false => format!("{open}\n{}\n{}{close}", items.iter().map(|i| format!("{}{i}", pad(depth + 1))).collect::<Vec<_>>().join(",\n"), pad(depth)),
+    };
+    match v {
+        Value::Null => l.null.to_owned(),
+        Value::Bool(b) => if *b { l.yes } else { l.no }.to_owned(),
+        Value::Number(n) => n.to_string(),
+        Value::String(t) => (l.quote)(t),
+        Value::Array(a) => block("[", "]", a.iter().map(|x| lit(x, l, depth + 1)).collect()),
+        Value::Object(o) => block("{", "}", o.iter().map(|(k, x)| format!("{}{}{}", (l.quote)(k), l.sep, lit(x, l, depth + 1))).collect()),
+    }
+}
+
+/// A body that is a JSON object or array: its spaces carry nothing, so it can be
+/// laid out as each language reads best.
+fn json(body: &str) -> Option<serde_json::Value> {
+    serde_json::from_str::<serde_json::Value>(body).ok().filter(|v| v.is_object() || v.is_array())
+}
+
+/// JSON indented by two, each line after the first moved right by `pad`.
+fn indented(v: &serde_json::Value, pad: &str) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_default().replace('\n', &format!("\n{pad}"))
+}
+
 /// The scheme, host and the rest of a url.
 fn parts(url: &str) -> (&str, &str, String) {
     let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
@@ -73,6 +122,7 @@ pub fn code(lang: &str, method: &str, url: &str, headers: &[(String, String)], b
     }
     let content_type = headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.as_str());
     let has_body = !body.is_empty();
+    let data = json(body);
     let lines = |f: &dyn Fn(&str, &str) -> String| headers.iter().map(|(n, v)| f(n, v)).collect::<Vec<_>>();
     match lang {
         "HTTP" => {
@@ -94,7 +144,8 @@ pub fn code(lang: &str, method: &str, url: &str, headers: &[(String, String)], b
                 out += "\n";
             }
             if has_body {
-                out += &format!("const raw = {};\n\n", q(body));
+                let raw = data.as_ref().map_or_else(|| q(body), |v| format!("JSON.stringify({})", lit(v, &JS, 0)));
+                out += &format!("const raw = {raw};\n\n");
             }
             out += &format!("const requestOptions = {{\n  method: {},\n", q(method));
             if !headers.is_empty() {
@@ -109,7 +160,8 @@ pub fn code(lang: &str, method: &str, url: &str, headers: &[(String, String)], b
         "Node.js - Axios" => {
             let mut out = String::from("const axios = require(\"axios\");\n");
             if has_body {
-                out += &format!("let data = {};\n", q(body));
+                let raw = data.as_ref().map_or_else(|| q(body), |v| format!("JSON.stringify({})", lit(v, &JS, 0)));
+                out += &format!("let data = {raw};\n");
             }
             out += &format!("\nlet config = {{\n  method: {},\n  maxBodyLength: Infinity,\n  url: {},\n", q(&method.to_lowercase()), q(url));
             if !headers.is_empty() {
@@ -121,7 +173,12 @@ pub fn code(lang: &str, method: &str, url: &str, headers: &[(String, String)], b
             out + "};\n\naxios.request(config)\n  .then((response) => {\n    console.log(JSON.stringify(response.data));\n  })\n  .catch((error) => {\n    console.log(error);\n  });"
         }
         "Python - Requests" => {
-            let mut out = format!("import requests\n\nurl = {}\n\npayload = {}\nheaders = {{", q(url), if has_body { q(body) } else { "{}".into() });
+            let payload = match (&data, has_body) {
+                (Some(v), _) => format!("json.dumps({})", lit(v, &PY, 0)),
+                (None, true) => q(body),
+                (None, false) => "{}".into(),
+            };
+            let mut out = format!("import requests\n{}\nurl = {}\n\npayload = {payload}\nheaders = {{", if data.is_some() { "import json\n" } else { "" }, q(url));
             if !headers.is_empty() {
                 out += &format!("\n{}\n", lines(&|n, v| format!("  {}: {}", q(n), q(v))).join(",\n"));
             }
@@ -131,7 +188,8 @@ pub fn code(lang: &str, method: &str, url: &str, headers: &[(String, String)], b
             let imports = if has_body { "  \"fmt\"\n  \"io\"\n  \"net/http\"\n  \"strings\"\n" } else { "  \"fmt\"\n  \"io\"\n  \"net/http\"\n" };
             let mut out = format!("package main\n\nimport (\n{imports})\n\nfunc main() {{\n  url := {}\n  method := {}\n\n", q(url), q(method));
             if has_body {
-                out += &format!("  payload := strings.NewReader({})\n\n", q(body));
+                let raw = data.as_ref().filter(|_| !body.contains('`')).map_or_else(|| q(body), |v| format!("`{}`", indented(v, "  ")));
+                out += &format!("  payload := strings.NewReader({raw})\n\n");
             }
             out += &format!("  client := &http.Client{{}}\n  req, err := http.NewRequest(method, url, {})\n  if err != nil {{\n    fmt.Println(err)\n    return\n  }}\n", if has_body { "payload" } else { "nil" });
             out += &lines(&|n, v| format!("  req.Header.Add({}, {})\n", q(n), q(v))).concat();
@@ -142,7 +200,9 @@ pub fn code(lang: &str, method: &str, url: &str, headers: &[(String, String)], b
             // OkHttp wants a body on POST, PUT and PATCH, even an empty one.
             let needs = has_body || matches!(method, "POST" | "PUT" | "PATCH");
             if needs {
-                out += &format!("MediaType mediaType = MediaType.parse({});\nRequestBody body = RequestBody.create(mediaType, {});\n", q(content_type.unwrap_or("text/plain")), q(body));
+                // A text block keeps JSON as it reads; its backslashes are escapes.
+                let raw = data.as_ref().map_or_else(|| q(body), |v| format!("\"\"\"\n  {}\"\"\"", indented(v, "  ").replace('\\', "\\\\")));
+                out += &format!("MediaType mediaType = MediaType.parse({});\nRequestBody body = RequestBody.create(mediaType, {raw});\n", q(content_type.unwrap_or("text/plain")));
             }
             out += &format!("Request request = new Request.Builder()\n  .url({})\n  .method({}, {})\n", q(url), q(method), if needs { "body" } else { "null" });
             out += &lines(&|n, v| format!("  .addHeader({}, {})\n", q(n), q(v))).concat();
@@ -153,7 +213,9 @@ pub fn code(lang: &str, method: &str, url: &str, headers: &[(String, String)], b
             // The content type belongs to the content, not to the request's headers.
             out += &headers.iter().filter(|(n, _)| !n.eq_ignore_ascii_case("content-type")).map(|(n, v)| format!("request.Headers.Add({}, {});\n", q(n), q(v))).collect::<String>();
             if has_body {
-                out += &format!("var content = new StringContent({}, null, {});\nrequest.Content = content;\n", q(body), q(content_type.unwrap_or("text/plain")));
+                // A raw string literal: nothing in it is an escape, and the closing quotes set its margin.
+                let raw = data.as_ref().map_or_else(|| q(body), |v| format!("\"\"\"\n    {}\n    \"\"\"", indented(v, "    ")));
+                out += &format!("var content = new StringContent({raw}, null, {});\nrequest.Content = content;\n", q(content_type.unwrap_or("text/plain")));
             }
             out + "var response = await client.SendAsync(request);\nresponse.EnsureSuccessStatusCode();\nConsole.WriteLine(await response.Content.ReadAsStringAsync());"
         }
@@ -164,7 +226,8 @@ pub fn code(lang: &str, method: &str, url: &str, headers: &[(String, String)], b
                 php(method)
             );
             if has_body {
-                out += &format!("  CURLOPT_POSTFIELDS => {},\n", php(body));
+                let raw = data.as_ref().map_or_else(|| php(body), |v| php(&indented(v, "  ")));
+                out += &format!("  CURLOPT_POSTFIELDS => {raw},\n");
             }
             if !headers.is_empty() {
                 out += &format!("  CURLOPT_HTTPHEADER => array(\n{}\n  ),\n", lines(&|n, v| format!("    {}", php(&format!("{n}: {v}")))).join(",\n"));
@@ -172,24 +235,25 @@ pub fn code(lang: &str, method: &str, url: &str, headers: &[(String, String)], b
             out + "));\n\n$response = curl_exec($curl);\n\ncurl_close($curl);\necho $response;"
         }
         "Ruby - Net::HTTP" => {
-            // Ruby's double quotes run `#{…}`: a `#` is escaped.
-            let rb = |t: &str| q(t).replace('#', "\\#");
             let secure = url.starts_with("https://");
-            let mut out = format!("require \"uri\"\nrequire \"net/http\"\n\nurl = URI({})\n\nhttp = Net::HTTP.new(url.host, url.port)\n", rb(url));
+            let mut out = format!("require \"uri\"\n{}require \"net/http\"\n\nurl = URI({})\n\nhttp = Net::HTTP.new(url.host, url.port)\n", if data.is_some() { "require \"json\"\n" } else { "" }, rb(url));
             if secure {
                 out += "http.use_ssl = true\n";
             }
             out += &format!("\nrequest = Net::HTTP::{}.new(url)\n", title(method));
             out += &lines(&|n, v| format!("request[{}] = {}\n", rb(n), rb(v))).concat();
             if has_body {
-                out += &format!("request.body = {}\n", rb(body));
+                let raw = data.as_ref().map_or_else(|| rb(body), |v| format!("JSON.dump({})", lit(v, &RB, 0)));
+                out += &format!("request.body = {raw}\n");
             }
             out + "\nresponse = http.request(request)\nputs response.read_body"
         }
         "Swift - URLSession" => {
             let mut out = String::new();
             if has_body {
-                out += &format!("let parameters = {}\nlet postData = parameters.data(using: .utf8)\n\n", braced(body));
+                // A multi-line string: its backslashes are escapes.
+                let raw = data.as_ref().map_or_else(|| braced(body), |v| format!("\"\"\"\n{}\n\"\"\"", indented(v, "").replace('\\', "\\\\")));
+                out += &format!("let parameters = {raw}\nlet postData = parameters.data(using: .utf8)\n\n");
             }
             out += &format!("var request = URLRequest(url: URL(string: {})!, timeoutInterval: Double.infinity)\n", braced(url));
             out += &lines(&|n, v| format!("request.addValue({}, forHTTPHeaderField: {})\n", braced(v), braced(n))).concat();
@@ -203,7 +267,16 @@ pub fn code(lang: &str, method: &str, url: &str, headers: &[(String, String)], b
             let mut out = format!("fn main() -> Result<(), Box<dyn std::error::Error>> {{\n    let client = reqwest::blocking::Client::new();\n    let response = client\n        .request(reqwest::Method::{method}, {})\n", braced(url));
             out += &lines(&|n, v| format!("        .header({}, {})\n", braced(n), braced(v))).concat();
             if has_body {
-                out += &format!("        .body({})\n", braced(body));
+                let raw = data.as_ref().map_or_else(
+                    || braced(body),
+                    |v| {
+                        let text = indented(v, "        ");
+                        // As many #s as keep the text from closing the raw string early.
+                        let hashes = "#".repeat((1..).find(|n| !text.contains(&format!("\"{}", "#".repeat(*n)))).unwrap_or(1));
+                        format!("r{hashes}\"{text}\"{hashes}")
+                    },
+                );
+                out += &format!("        .body({raw})\n");
             }
             out + "        .send()?;\n    println!(\"{}\", response.text()?);\n    Ok(())\n}"
         }
@@ -355,6 +428,28 @@ mod tests {
     }
 
     #[test]
+    fn a_json_body_reads_as_each_language_writes_data() {
+        let headers = [h("Content-Type", "application/json")];
+        let body = r#"{"s":"a\\b \"q\" #{x}","ok":true,"none":null,"tags":["x"],"e":{}}"#;
+        let c = |lang| code(lang, "POST", "https://x", &headers, body, None);
+        assert!(c("JavaScript - Fetch").contains("const raw = JSON.stringify({\n  \"s\": \"a\\\\b \\\"q\\\" #{x}\",\n  \"ok\": true,"), "{}", c("JavaScript - Fetch"));
+        let py = c("Python - Requests");
+        assert!(py.starts_with("import requests\nimport json\n") && py.contains("    \"ok\": True,\n    \"none\": None,") && py.contains("\"e\": {}\n})"), "{py}");
+        let ruby = c("Ruby - Net::HTTP");
+        assert!(ruby.contains("require \"json\"") && ruby.contains("\"none\" => nil") && ruby.contains("\\#{x}"), "{ruby}");
+        assert!(c("Go - Native").contains("strings.NewReader(`{\n    \"s\""), "{}", c("Go - Native"));
+        assert!(c("Java - OkHttp").contains("create(mediaType, \"\"\"\n  {\n    \"s\": \"a\\\\\\\\b"), "{}", c("Java - OkHttp"));
+        assert!(c("C# - HttpClient").contains("StringContent(\"\"\"\n    {\n      \"s\": \"a\\\\b"), "{}", c("C# - HttpClient"));
+        assert!(c("Swift - URLSession").contains("let parameters = \"\"\"\n{\n  \"s\": \"a\\\\\\\\b"), "{}", c("Swift - URLSession"));
+        assert!(c("Rust - reqwest").contains(".body(r#\"{\n          \"s\""), "{}", c("Rust - reqwest"));
+        // A raw string that would close early takes another #.
+        assert!(code("Rust - reqwest", "POST", "https://x", &[], r##"{"a":"\"#"}"##, None).contains("r##\"{"));
+        // Exactly as typed in cURL and HTTP, and a body that is not JSON stays a plain string.
+        assert!(c("cURL").contains(&format!("--data '{}'", body.replace('\'', "'\\''"))));
+        assert!(code("JavaScript - Fetch", "POST", "https://x", &[], "a=1", None).contains("const raw = \"a=1\";"));
+    }
+
+    #[test]
     fn form_data_and_files_go_by_name() {
         let parts = Payload::Parts(vec![("note".into(), "hi".into(), false), ("doc".into(), "/Users/x/a.pdf".into(), true)]);
         let curl = code("cURL", "POST", "https://x/up", &[], "", Some(&parts));
@@ -367,3 +462,4 @@ mod tests {
         assert!(code("Go - Native", "POST", "https://x", &[], "", Some(&parts)).starts_with("// The form-data"));
     }
 }
+
