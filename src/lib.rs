@@ -587,14 +587,16 @@ mod glue {
     }
 
     /// The pane's top line, the same while sending and once answered so nothing
-    /// jumps: the title, what came back, then its actions at the far end.
+    /// jumps: the title, what came back, then its actions right after it.
     fn head(status: Vec<Node>, actions: Vec<Node>) -> Node {
-        let row = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., full_width: true, ..Style::default() };
-        let gap = bx(Style { grow: true, ..Style::default() }, vec![], None, "");
-        // Clear of the pane's handle at the right.
-        let handle = bx(Style { width: Some(24.), ..Style::default() }, vec![], None, "");
+        let row = Style { direction: Direction::Row, align: Some(Place::Start), gap: 8., full_width: true, ..Style::default() };
         let title = Node::Label { text: "Response".into(), style: Style { text_size: Some(TextSize::Sm), bold: true, ..Style::default() }, marks: vec![] };
-        bx(row, std::iter::once(title).chain(status).chain([gap]).chain(actions).chain([handle]).collect(), None, "")
+        // One line that, in a narrow pane, goes onto more lines left to right: the time,
+        // the size and the actions then sit together under the title, none left alone.
+        let rest = bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., wrap: true, grow: true, min_width: Some(0.), ..Style::default() }, std::iter::once(title).chain(status).chain(actions).collect(), None, "");
+        // Clear of the pane's handle at the right.
+        let handle = bx(Style { width: Some(24.), min_width: Some(24.), ..Style::default() }, vec![], None, "");
+        bx(row, vec![rest, handle], None, "")
     }
 
     /// Why a send got no answer, as a card: a mark, a heading, then the reason.
@@ -963,7 +965,8 @@ mod glue {
 
     /// binary's file, and how it goes.
     fn binary_rows(file: &str) -> Vec<Node> {
-        let row = Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., full_width: true, ..Style::default() };
+        // The handle's room stays at the top right however many lines the rest takes.
+        let row = Style { direction: Direction::Row, align: Some(Place::Start), gap: 8., full_width: true, ..Style::default() };
         let chosen = if file.is_empty() { quiet("No file chosen.") } else { file_chip(file) };
         let label = if file.is_empty() { "Choose file" } else { "Change file" };
         vec![
@@ -1198,7 +1201,7 @@ mod glue {
         let options = vec!["Pre-request".to_owned(), "Post-response".to_owned()];
         main.push(Node::Choice { id: "script-phase".into(), options, selected: Some(if post_picked { "Post-response" } else { "Pre-request" }.into()) });
         let (id, text) = if post_picked { ("post-script", post) } else { ("pre-script", pre) };
-        main.push(live(&format!("{prefix}{id}"), vec![Field { multiline: true, wrap: true, code: true, ..field("script", "", text) }]));
+        main.push(live(&format!("{prefix}{id}"), vec![Field { multiline: true, wrap: true, code: true, fill: prefix.is_empty(), ..field("script", "", text) }]));
     }
 
     /// The address, metadata and settings of a gRPC call of `r`, its variables and auth filled in.
@@ -3639,18 +3642,18 @@ mod glue {
                             left.extend(file_rows(&r.files));
                         }
                         BodyMode::File => left.extend(binary_rows(&r.file)),
-                        _ => left.push(live("body", vec![Field { multiline: true, wrap: true, code: true, ..field("body", "", &r.body) }])),
+                        _ => left.push(live("body", vec![Field { multiline: true, wrap: true, code: true, fill: true, ..field("body", "", &r.body) }])),
                     }
                 }
                 "settings" if r.kind == Kind::Mqtt => left.extend(mqtt_settings_rows(&r.mqtt)),
                 "settings" => left.extend(settings_rows(&r.settings, r.kind == Kind::Grpc)),
                 "will" => left.extend(will_rows(&r.mqtt)),
                 "scripts" => script_editor(&mut left, self.script_phase, "", &r.pre_script, &r.post_script),
-                "query" => left.push(live("query", vec![Field { multiline: true, wrap: true, code: true, ..field("query", "", &r.query) }])),
-                "variables" => left.push(live("variables", vec![Field { multiline: true, wrap: true, code: true, ..field("variables", "Variables, as JSON", &r.variables) }])),
+                "query" => left.push(live("query", vec![Field { multiline: true, wrap: true, code: true, fill: true, ..field("query", "", &r.query) }])),
+                "variables" => left.push(live("variables", vec![Field { multiline: true, wrap: true, code: true, fill: true, ..field("variables", "Variables, as JSON", &r.variables) }])),
                 "schema" => self.schema_rows(&mut left, &r.url),
                 "message" if r.kind == Kind::Grpc => {
-                    left.push(live("ws-message", vec![Field { multiline: true, wrap: true, code: true, ..field("body", "", &r.body) }]));
+                    left.push(live("ws-message", vec![Field { multiline: true, wrap: true, code: true, fill: true, ..field("body", "", &r.body) }]));
                     // The method's fields, filled with examples, next to Beautify.
                     let example = matches!(pool, Some(Ok(_)) if !r.rpc.is_empty()).then(|| link("Example message", "grpc-example"));
                     let tools: Vec<Node> = beautify.into_iter().chain(example).collect();
@@ -3668,7 +3671,7 @@ mod glue {
                         None => left.push(quiet("The methods come from the server's reflection, asked with this request's metadata and auth. To use a .proto file instead, import one from the method list.")),
                         Some(text) => {
                             left.push(quiet("One file. It may import Google's well-known types (google/protobuf/...); paste anything else it imports into it."));
-                            left.push(live("proto", vec![Field { multiline: true, wrap: true, code: true, ..field("proto", "", text) }]));
+                            left.push(live("proto", vec![Field { multiline: true, wrap: true, code: true, fill: true, ..field("proto", "", text) }]));
                         }
                     }
                 }
@@ -3676,7 +3679,7 @@ mod glue {
                     let subscribe = Field { multiline: true, placeholder: "sensors/#".into(), ..field("subscribe", "Subscribe to, one topic a line", &r.subscribe) };
                     left.push(live("ws-message", vec![subscribe]));
                     left.push(Node::row(vec![Node::Button { id: "mqtt-subscribe".into(), label: "Subscribe".into(), primary: false }, quiet(if connected { "Subscribes now, as well as on connecting." } else { "Subscribed to on connecting." })]));
-                    let fields = vec![Field { placeholder: "sensors/kitchen".into(), ..field("event", "Topic", &r.event) }, Field { multiline: true, wrap: true, code: true, ..field("body", "Message, as text or JSON", &r.body) }];
+                    let fields = vec![Field { placeholder: "sensors/kitchen".into(), ..field("event", "Topic", &r.event) }, Field { multiline: true, wrap: true, code: true, fill: true, ..field("body", "Message, as text or JSON", &r.body) }];
                     left.push(live("broker-message", fields));
                     let retain = Node::Choice { id: "mqtt-retain".into(), options: vec!["Not retained".into(), "Retained".into()], selected: Some(if r.retain { "Retained" } else { "Not retained" }.into()) };
                     left.push(Node::row(vec![qos_choice("mqtt-qos", r.qos), retain]));
@@ -3689,7 +3692,7 @@ mod glue {
                     let fields = vec![
                         Field { placeholder: "Empty: the default exchange".into(), ..field("exchange", "Exchange", &r.exchange) },
                         Field { placeholder: "A queue's name, for the default exchange".into(), ..field("event", "Routing key", &r.event) },
-                        Field { multiline: true, wrap: true, code: true, ..field("body", "Message, as text or JSON", &r.body) },
+                        Field { multiline: true, wrap: true, code: true, fill: true, ..field("body", "Message, as text or JSON", &r.body) },
                     ];
                     left.push(live("broker-message", fields));
                     left.push(Node::row(std::iter::once(Node::Button { id: "ws-send".into(), label: "Publish".into(), primary: connected }).chain(beautify).collect()));
@@ -3703,7 +3706,7 @@ mod glue {
                         Field { placeholder: "orders".into(), ..field("event", "Topic", &r.event) },
                         Field { placeholder: "user-42".into(), ..field("kafka-key", "Key, empty for none", &r.kafka.key) },
                         Field { placeholder: "0".into(), ..field("kafka-partition", "Partition, empty to pick one", &r.kafka.partition) },
-                        Field { multiline: true, wrap: true, code: true, ..field("body", "Value, as text or JSON", &r.body) },
+                        Field { multiline: true, wrap: true, code: true, fill: true, ..field("body", "Value, as text or JSON", &r.body) },
                     ];
                     left.push(live("broker-message", fields));
                     let acks = Node::Choice { id: "kafka-acks".into(), options: vec!["Wait for acks".into(), "No acks".into()], selected: Some(if r.kafka.no_acks { "No acks" } else { "Wait for acks" }.into()) };
@@ -3712,7 +3715,7 @@ mod glue {
                 }
                 "message" => {
                     let sio = r.kind == Kind::SocketIo;
-                    let mut fields = vec![Field { multiline: true, wrap: true, code: true, ..field("body", if sio { "Data, as JSON or text" } else { "" }, &r.body) }];
+                    let mut fields = vec![Field { multiline: true, wrap: true, code: true, fill: true, ..field("body", if sio { "Data, as JSON or text" } else { "" }, &r.body) }];
                     if sio {
                         fields.insert(0, Field { placeholder: "message".into(), ..field("event", "Event", &r.event) });
                     }
@@ -3786,7 +3789,7 @@ mod glue {
                 .collect();
             let list = bx(Style { width: Some(190.), gap: 2., ..Style::default() }, langs, None, "");
             // In the code box the scripts use, line numbers and all; with no event, nothing typed is kept.
-            let shown = Node::Form { id: "code-view".into(), fields: vec![Field { multiline: true, wrap: false, code: true, rows: 22, ..field("code", &self.code_lang, &code) }], submit: String::new(), inline: false, change: None };
+            let shown = Node::Form { id: "code-view".into(), fields: vec![Field { multiline: true, wrap: true, code: true, rows: 22, ..field("code", &self.code_lang, &code) }], submit: String::new(), inline: false, change: None };
             let said = if done { "Copied to the clipboard." } else { "Variables are filled in from the collection and the environment in use, tokens included." };
             let note = Node::Label { text: said.into(), style: Style { grow: true, text_size: Some(TextSize::Xs), text_color: Some(if done { Token::Accent } else { Token::Muted }), ..Style::default() }, marks: vec![] };
             let head = bx(Style { direction: Direction::Row, align: Some(Place::Center), gap: 8., full_width: true, ..Style::default() }, vec![note, copy], None, "");
@@ -3818,10 +3821,11 @@ mod glue {
                 // A message on its own line, where it can wrap.
                 Some(Err(e)) if e == "Cancelled." => return vec![head(vec![], vec![]), middle(vec![Node::Label { text: "Request cancelled".into(), style: Style { text_size: Some(TextSize::Sm), text_color: Some(Token::Muted), ..Style::default() }, marks: vec![] }])],
                 Some(Err(e)) => return vec![head(vec![], vec![]), failed(e)],
-                None => vec![Node::text("Press Send to see the response here.", TextStyle::Muted)],
+                // In a box that may narrow, so the line wraps in a narrow pane.
+                None => vec![bx(Style { grow: true, min_width: Some(0.), ..Style::default() }, vec![Node::text("Press Send to see the response here.", TextStyle::Muted)], None, "")],
             };
             // A response that came back can be kept with its request, as Postman's Save as example does.
-            let save = (savable && matches!(answer, Some(Ok(a)) if a.grpc.is_none())).then(|| framed("save", "save-example", "Save as example in the collection", false));
+            let save = (savable && matches!(answer, Some(Ok(a)) if a.grpc.is_none())).then(|| icon_button("save-example", "save", "Save as example in the collection", None));
             // The body to a file of the user's: text as it is, other bytes as they came.
             let mut right = vec![head(status, save.into_iter().collect())];
             let Some(Ok(a)) = answer else { return right };
@@ -3978,7 +3982,7 @@ mod glue {
             let mut left = vec![Node::Tabs { id: "tab".into(), tabs, selected: Some(tab.into()), closable: false, add: None, menu: vec![], find: false, closed: vec![], dirty: vec![] }];
             left.push(match tab {
                 "headers" => pairs("example-headers", &x.headers, "Key"),
-                "body" => live("example-body", vec![Field { multiline: true, wrap: true, code: true, ..field("body", "", &x.body) }]),
+                "body" => live("example-body", vec![Field { multiline: true, wrap: true, code: true, fill: true, ..field("body", "", &x.body) }]),
                 _ => pairs("example-params", &params, "Key"),
             });
             // What came back, with the status it is filed under.
