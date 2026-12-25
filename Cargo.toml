@@ -1,6 +1,6 @@
 [package]
 name = "fennec"
-version = "0.1.14"
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Fennec API: send HTTP requests, keep them in collections, import and export Postman collections."

@@ -317,7 +317,7 @@ checksum = "c6e8948ce679d00a02a94739ea185595dca7118ed04feb991127e443bd3d761f"
 
 [[package]]
 name = "fennec"
-version = "0.1.14"
+version = "0.1.0"
 dependencies = [
  "base64",
  "boa_engine",
