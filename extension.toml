@@ -1,5 +1,5 @@
-id = "api-client"
-name = "Portix API Client"
+id = "fennec-api-client"
+name = "Fennec API"
 version = "0.1.14"
 schema_version = 1
 # Response timing needs Portix 0.1.19. With 0.1.20 the sidebar lays itself out as its
@@ -11,13 +11,13 @@ schema_version = 1
 # with the pane and long lines wrap under their indent. Sending over HTTP/2 and HTTP/3
 # needs 0.1.29, whose http interface has send-over and start-over.
 min_portix = "0.1.29"
-authors = ["Portix"]
+authors = ["Fennec"]
 description = "Send HTTP and GraphQL requests and read the answers: status, time, headers and body, with images and pages previewed. Open WebSockets, server-sent event streams and Socket.IO, call gRPC methods, and publish and subscribe over MQTT, RabbitMQ and Kafka. Keep requests in collections with {{variables}}, run a collection's requests in turn with the Runner, and import from Postman, Insomnia, Bruno and OpenAPI."
 repository = "https://github.com/chimeramutate/fennec-api"
 
 [views.requests]
-label = "Portix API Client"
-icon = "icons/api.svg"
+label = "Fennec API"
+icon = "icons/fennec-api.svg"
 compact = true
 console = true
 

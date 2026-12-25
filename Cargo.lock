@@ -316,6 +316,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6e8948ce679d00a02a94739ea185595dca7118ed04feb991127e443bd3d761f"
 
 [[package]]
+name = "fennec"
+version = "0.1.14"
+dependencies = [
+ "base64",
+ "boa_engine",
+ "getrandom",
+ "hmac",
+ "md-5",
+ "portix-extension",
+ "prost",
+ "prost-reflect",
+ "protox",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha1",
+ "sha2",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -940,26 +960,6 @@ name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
-
-[[package]]
-name = "fennec-api"
-version = "0.1.14"
-dependencies = [
- "base64",
- "boa_engine",
- "getrandom",
- "hmac",
- "md-5",
- "portix-extension",
- "prost",
- "prost-reflect",
- "protox",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha1",
- "sha2",
-]
 
 [[package]]
 name = "portix-extension"

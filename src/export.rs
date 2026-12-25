@@ -70,11 +70,11 @@ pub fn insomnia(c: &Collection) -> String {
             n => format!("{{{{ _.{n} }}}}"),
         })
     };
-    let ws = "wrk_portix";
+    let ws = "wrk_fennec";
     let data: Map<String, Value> = c.variables.iter().filter(|v| v.on && !v.key.is_empty()).map(|v| (v.key.clone(), Value::String(tag(&v.value)))).collect();
     let mut resources = vec![
         json!({ "_id": ws, "_type": "workspace", "parentId": null, "name": c.name, "scope": "collection" }),
-        json!({ "_id": "env_portix", "_type": "environment", "parentId": ws, "name": "Base Environment", "data": data }),
+        json!({ "_id": "env_fennec", "_type": "environment", "parentId": ws, "name": "Base Environment", "data": data }),
     ];
     let folders = folders(c);
     let id_of = |path: &[String]| if path.is_empty() { ws.to_owned() } else { format!("fld_{}", folders.iter().position(|f| f == path).unwrap_or(0)) };
@@ -120,7 +120,7 @@ pub fn insomnia(c: &Collection) -> String {
             "body": body,
         }));
     }
-    let out = json!({ "_type": "export", "__export_format": 4, "__export_source": "portix", "resources": resources });
+    let out = json!({ "_type": "export", "__export_format": 4, "__export_source": "fennec-api", "resources": resources });
     serde_json::to_string_pretty(&out).unwrap_or_default()
 }
 

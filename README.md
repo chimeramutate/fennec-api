@@ -1,4 +1,4 @@
-# Portix API Client
+# Fennec API
 
 Send HTTP, GraphQL and gRPC requests, open WebSockets, event streams and Socket.IO connections, and talk to MQTT, RabbitMQ and Kafka brokers, from Portix, laid out as in Bruno and Postman. [REQUESTS.md](REQUESTS.md) walks through each kind of request.
 
@@ -39,7 +39,7 @@ Collections stay on this computer, readable by you only.
 
 ```sh
 cargo build --release --target wasm32-wasip2
-cp target/wasm32-wasip2/release/portix_api_client.wasm extension.wasm
+cp target/wasm32-wasip2/release/fennec.wasm extension.wasm
 ```
 
 Needs Portix 0.1.29 or later.
